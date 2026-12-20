@@ -3,7 +3,7 @@ import threading
 import random
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, List, Tuple
+from typing import Any, Optional, List, Tuple
 from playwright.sync_api import Page, Locator
 from app.models import LikeState, LikeProcessResult, FeedPost
 from naver.resolver import MobileDOMResolver

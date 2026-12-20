@@ -5,7 +5,7 @@ import time
 import uuid
 import traceback
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, List, Dict
+from typing import Tuple, Any, Callable, Optional, List, Dict
 from playwright.sync_api import Page
 from app.models import (
     FeedPost, PostProcessResult, LikeProcessResult, CommentProcessResult,

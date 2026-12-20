@@ -13,7 +13,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Optional
+from typing import List, Dict, Optional
 from src.logger import logger
 
 
