@@ -129,6 +129,13 @@ def test_combined_audit_scans_comments_once_and_exports_both_lists(tmp_path, req
     comments.assert_called_once()
     likes.assert_called_once()
     assert len(result["summary_csv_paths"]) == 2
+    from openpyxl import load_workbook
+    assert result["workbook_path"]
+    workbook = load_workbook(result["workbook_path"], read_only=True)
+    assert workbook.sheetnames == ["기존 이웃", "서로이웃 신청자"]
+    assert workbook["기존 이웃"].max_row == 3
+    assert "댓글 수" in next(workbook["서로이웃 신청자"].values)
+    workbook.close()
     assert len({os.path.basename(p) for p in result["summary_csv_paths"]}) == 2
     sheets = {}
     for path in result["summary_csv_paths"]:
@@ -146,6 +153,23 @@ def test_combined_audit_scans_comments_once_and_exports_both_lists(tmp_path, req
         assert sheets["applicants"] == []
         assert result["audit_state"] == "partial"
         assert result["report"]["request_collection_state"] == "failed"
+
+
+def test_applicant_comment_completeness_is_independent_of_likes(tmp_path):
+    applicant = BuddyInfo("new", "신청자", "", "", "신청대기", None, "")
+    buddy = BuddyInfo("old", "기존", "", "", "이웃", None, "")
+    with patch("services.engagement_audit_service.BuddyRequestCollector.collect_received", return_value=BuddyCollectionResult({"new": applicant}, "complete", 1, 1, 1, [])), \
+         patch("services.engagement_audit_service.BuddyListCollector.collect_all_buddies", return_value=BuddyCollectionResult({"old": buddy}, "complete", 1, 1, 1, [])), \
+         patch("services.engagement_audit_service.MyBlogRecentPostService.fetch_recent_posts", return_value=[{"log_no": "123", "title": "글"}]), \
+         patch("services.engagement_audit_service.ReactionParticipantCollector.collect", return_value=([], "partial", None)), \
+         patch("services.engagement_audit_service.CommentParticipantCollector.collect", return_value=([], "complete", 0)):
+        result = EngagementAuditService.run_audit(MagicMock(), "me", output_dir=str(tmp_path), target_scope="all")
+    assert result["audit_state"] == "partial"
+    assert result["report"]["applicant_comment_state"] == "complete"
+    with open(result["summary_csv_paths"][1], encoding="utf-8-sig", newline="") as handle:
+        row = next(csv.DictReader(handle))
+    assert row["댓글 수"] == "0"
+    assert row["확인 상태"] == "댓글 없음"
 
 
 def test_partial_request_scan_never_confirms_no_reaction(tmp_path):

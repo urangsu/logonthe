@@ -8,6 +8,7 @@ class FeedSourceType(str, Enum):
     TARGETED_SEARCH = "targeted_search"
     RECOMMENDATION = "recommendation"
     DIRECT = "direct"
+    RECOVERY = "recovery"
 
 
 class LikeState(str, Enum):
@@ -139,6 +140,7 @@ class FeedPost:
     author: Optional[str] = None
     excerpt: Optional[str] = None
     neighbor_count: Optional[int] = None
+    card_like_count: Optional[int] = None
 
 
 @dataclass

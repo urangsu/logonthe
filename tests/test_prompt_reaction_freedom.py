@@ -102,3 +102,18 @@ def test_thoughtful_length_and_period_contract_is_preserved():
     prompt = AIPromptBuilder.build_v3_5(title="산책", excerpt="바람이 좋아요", style_policy=policy)
     assert policy.target_length_desc in prompt
     assert "마침표 없이" not in prompt
+
+
+def test_runtime_plan_is_compacted_without_losing_context_or_custom_override():
+    title = "만두 맛집"
+    body = "만두피가 얇고 속이 꽉 차요"
+    plan = ReactionContextPlanner.plan(title, body)
+    args = dict(title=title, excerpt=body, reaction_plan=plan)
+    prompt = AIPromptBuilder.build_v3_5(**args, reaction_instruction=plan.reaction_instruction)
+    assert plan.reaction_instruction not in prompt
+    assert prompt.count("음식 글:") == 1
+    assert prompt.endswith(body)
+    assert "억지 질문 없이" in prompt
+    assert len(prompt) < 370
+    custom = AIPromptBuilder.build_v3_5(**args, reaction_instruction="만두피 두께에 반응해")
+    assert "만두피 두께에 반응해" in custom

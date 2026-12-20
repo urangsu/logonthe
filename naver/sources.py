@@ -357,6 +357,9 @@ class RecommendationFeedSource(FeedSource):
                     )
                     continue
                 cards_topic_eligible += 1
+                metrics = MobileDOMResolver.card_metrics(card, raw_href)
+                post.card_like_count = metrics.get("likes")
+                post.neighbor_count = metrics.get("neighbors")
 
                 if post.key not in self.seen_keys:
                     self.seen_keys.add(post.key)
@@ -375,7 +378,7 @@ class RecommendationFeedSource(FeedSource):
             f"seen={cards_seen}\nparsed={cards_parsed}\nalreadyExamined={cards_already_examined}\n"
             f"topicEligible={cards_topic_eligible}\ntopicBlocked={cards_topic_blocked}\n"
             f"sameBlog={cards_same_blog}\n"
-            f"eligibilityStage=detail\n"
+            f"eligibilityStage=card+detail\n"
             f"allowed={len(discovered)}\ndomError={card_dom_errors}"
         )
 

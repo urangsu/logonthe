@@ -56,6 +56,7 @@ def test_plan_pre_like_delay_uses_configured_range():
 @pytest.mark.parametrize("method, low_key, high_key", [
     ("wait_page_settle", "page_settle_min", "page_settle_max"),
     ("wait_post_like", "post_like_delay_min", "post_like_delay_max"),
+    ("wait_excluded_post", "excluded_post_delay_min", "excluded_post_delay_max"),
     ("wait_next_post", "next_post_delay_min", "next_post_delay_max"),
 ])
 def test_configured_wait_ranges_and_run_control_are_used(method, low_key, high_key):
@@ -84,3 +85,12 @@ def test_random_pause_uses_run_control_for_pause_ack_and_stop():
         waited = svc.maybe_pause()
     assert waited.stopped
     control.interruptible_wait.assert_called_once_with(8, stage="pacing_pause")
+
+
+def test_zero_excluded_delay_still_checks_stop():
+    control = MagicMock()
+    control.skip_event = threading.Event()
+    control.interruptible_wait.return_value = WaitInterruptionReason.STOPPED
+    svc = PacingService({"excluded_post_delay_min": 0, "excluded_post_delay_max": 0}, run_control=control)
+    assert svc.wait_excluded_post().stopped
+    control.interruptible_wait.assert_called_once_with(0, stage="pacing_excluded_post")

@@ -46,6 +46,7 @@ class RunControl:
         pause_event: Optional[threading.Event] = None,
         skip_event: Optional[threading.Event] = None,
         state_manager: Optional[object] = None,
+        execution_guard: Optional[Callable[[], Optional[str]]] = None,
     ):
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
@@ -65,6 +66,7 @@ class RunControl:
         self.consumed_skip_post_keys: Set[str] = set()
         self.current_stage: str = ""
         self.state_manager = state_manager
+        self.execution_guard = execution_guard
         self.on_state_change: Optional[Callable[[RunControlState, str], None]] = None
         self.control_id = uuid.uuid4().hex
 
@@ -172,9 +174,19 @@ class RunControl:
         """
         with self._lock:
             self.current_stage = stage
+            while self._checkpoint_once(stage):
+                pass
+
+    def _checkpoint_once(self, stage: str) -> bool:
+        with self._lock:
             if self.stop_event.is_set() or self.state == RunControlState.STOPPED:
                 self.state = RunControlState.STOPPED
                 raise StopRequestedException("작업 중지 요청됨")
+
+            if self.state == RunControlState.RUNNING and self.execution_guard:
+                reason = self.execution_guard()
+                if reason:
+                    self.request_pause(reason)
 
             if self.state == RunControlState.PAUSE_REQUESTED or self.pause_requested_event.is_set():
                 self.state = RunControlState.PAUSED
@@ -186,7 +198,9 @@ class RunControl:
                     try:
                         self.state_manager.update(
                             new_state=FeedState.PAUSED,
-                            message="작업 일시정지됨 (재개 대기 중)",
+                            message=("화면 잠금을 해제한 뒤 재개해 주세요" if self.pause_reason == "screen_locked"
+                                     else "화면 세션을 확인할 수 없습니다. 로그인 상태 확인 후 재개해 주세요" if self.pause_reason == "screen_session_unavailable"
+                                     else "작업 일시정지됨 (재개 대기 중)"),
                             pause_reason=self.pause_reason,
                         )
                     except Exception:
@@ -196,12 +210,14 @@ class RunControl:
                     self.on_state_change(RunControlState.PAUSED, self.pause_reason or "")
 
             # Every caller must wait, including callers arriving after the ACK.
+            waited = self.state == RunControlState.PAUSED
             while self.state == RunControlState.PAUSED and not self.stop_event.is_set():
                 self._cv.wait(timeout=0.05)
 
             if self.stop_event.is_set() or self.state == RunControlState.STOPPED:
                 self.state = RunControlState.STOPPED
                 raise StopRequestedException("작업 중지 요청됨")
+            return waited
 
     def interruptible_wait(
         self,

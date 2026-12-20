@@ -10,7 +10,8 @@ from ui.main_window import MainWindow
 
 
 def test_gui_restart_creates_new_control_and_events():
-    window = SimpleNamespace(state_mgr=None, after=lambda *args: None)
+    posted = []
+    window = SimpleNamespace(state_mgr=None, _post_ui=lambda *args: posted.append(args))
     window._sync_run_control_ui = lambda *args: None
     with patch("app.run_control.logger.log"):
         MainWindow._prepare_feed_run_control(window)
@@ -26,6 +27,7 @@ def test_gui_restart_creates_new_control_and_events():
         assert not new.skip_event.is_set()
         assert old.stop_event.is_set()
         new.request_pause("gemini_circuit_breaker")
+        assert posted[-1] == (window._sync_run_control_ui, RunControlState.PAUSE_REQUESTED, "gemini_circuit_breaker")
         assert new.state == RunControlState.PAUSE_REQUESTED
 
 

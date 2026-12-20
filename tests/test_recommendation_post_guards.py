@@ -83,6 +83,19 @@ class TestRecommendationPostGuards(unittest.TestCase):
             result = service.evaluate(detail, home, post())
         return result, service, home
 
+    def test_card_rejection_never_navigates(self):
+        processor = PostProcessor(cfg(), like_enabled=True, comment_enabled=True, state_manager=StateManager())
+        page = MagicMock()
+        candidate = post()
+        candidate.card_like_count = 130
+        self.assertEqual(processor.process(page, candidate).eligibility.reason, "like_count_exceeded")
+        page.goto.assert_not_called()
+        candidate = post(number=2)
+        candidate.neighbor_count = 1000
+        self.assertIsNone(processor.post_eligibility_service.precheck(candidate))
+        candidate.neighbor_count += 1
+        self.assertEqual(processor.post_eligibility_service.precheck(candidate).reason, "neighbor_count_exceeded")
+
     def test_boundaries(self):
         self.assertTrue(self.evaluate()[0].allowed)
         for arguments, reason in [({"neighbors": 1001}, "neighbor_count_exceeded"),
@@ -134,6 +147,29 @@ class TestRecommendationPostGuards(unittest.TestCase):
             with self.assertRaises(StopRequestedException):
                 service.evaluate(Page(), None, post())
         self.assertEqual(read.call_count, 1)
+
+    def test_cache_rejects_same_owner_only_and_expires_without_sliding(self):
+        service = PostEligibilityService(cfg())
+        detail, home = Page(detail=True, url=post().url), Page(visitors=290)
+        with patch("services.post_eligibility.time.monotonic", return_value=100):
+            service.reader.get(detail, home, "a", True, True)
+            self.assertEqual(service.precheck(post("A", 2)).reason, "daily_visitors_exceeded")
+            self.assertIsNone(service.precheck(post("b", 2)))
+        with patch("services.post_eligibility.time.monotonic", return_value=230):
+            self.assertIsNone(service.precheck(post("a", 3)))
+            home.visitors = 100
+            refreshed = service.reader.get(detail, home, "a", True, True)
+            self.assertTrue(refreshed["neighbors"].cached)
+            self.assertEqual(refreshed["visitors"].value, 100)
+            self.assertEqual(len(home.moves), 2)
+
+    def test_card_conflict_invalidates_old_neighbor_exclusion(self):
+        service = PostEligibilityService(cfg())
+        service.reader.get(Page(detail=True), Page(neighbors=1500), "a", True, False)
+        candidate = post()
+        candidate.neighbor_count = 500
+        self.assertIsNone(service.precheck(candidate))
+        self.assertIsNone(service.reader.cached("a", "neighbors"))
 
     def test_positive_and_private_cache(self):
         service = PostEligibilityService(cfg())
@@ -221,7 +257,7 @@ class TestRecommendationPostGuards(unittest.TestCase):
 
     def run_controller(self, target, allowed_after, batch=False, crash_after_like=False,
                        candidates=None, previous=(), liked=(), statuses=None, new_likes=False,
-                       server_previous=(), load_stalled=False, blog_limit=2):
+                       server_previous=(), load_stalled=False, blog_limit=2, blocked_topics=()):
         config = cfg(feed_source="recommendation", max_feed_items=target, campaign_id="test",
                      like_enabled=new_likes, comment_enabled=True, gemini_web_enabled=False,
                      auto_comment_submit_enabled=False, comment_blog_limit=blog_limit)
@@ -265,6 +301,7 @@ class TestRecommendationPostGuards(unittest.TestCase):
              patch.object(RecommendationFeedSource, "load_more", return_value=load_stalled), \
              patch.object(RecommendationFeedSource, "discover_posts", discover):
             controller = FeedController(config, history, StateManager())
+            controller.pacing.wait_excluded_post = MagicMock(return_value=MagicMock(stopped=False, skipped=False, seconds=0.5))
             controller.pacing.wait_next_post = MagicMock(return_value=MagicMock(stopped=False, skipped=False))
             controller.pacing.wait_post_like = MagicMock(return_value=MagicMock(stopped=False, skipped=False))
             controller.pacing.maybe_pause = MagicMock(return_value=None)
@@ -287,6 +324,11 @@ class TestRecommendationPostGuards(unittest.TestCase):
                     result.comment_result = CommentProcessResult(status=CommentSubmitState.SUBMITTED, already_present=True)
                 if new_likes and plan.process_like:
                     result.like_result = LikeProcessResult(action_taken=True, state_after=LikeState.LIKED)
+                if n in blocked_topics:
+                    result.eligibility = None
+                    result.comment_result = CommentProcessResult(
+                        status=CommentSubmitState.SKIPPED, error="topic_blocked:tech"
+                    )
                 processor.current_result = result
                 processor.post_eligibility_service.decisions[candidate.key] = result.eligibility
                 if crash_after_like:
@@ -302,10 +344,24 @@ class TestRecommendationPostGuards(unittest.TestCase):
     def test_controller_exclusions_preserve_target_and_pacing(self):
         controller, order, source = self.run_controller(target=2, allowed_after=3)
         self.assertEqual(order, [event for n in range(1, 6) for event in (("candidate", n), ("process", n))])
-        self.assertEqual(controller.pacing.wait_next_post.call_count, 5)
-        self.assertEqual(controller.pacing.wait_post_like.call_count, 3)
+        self.assertEqual(controller.pacing.wait_next_post.call_count, 2)
+        self.assertEqual(controller.pacing.maybe_pause.call_count, 2)
+        self.assertEqual(controller.pacing.wait_excluded_post.call_count, 3)
+        controller.pacing.wait_post_like.assert_not_called()
         self.assertIn("target_reached", controller.state_mgr.get_state().message)
-        self.assertEqual(source.max_items, 50)  # max(target*5, 50): 목표는 실제 댓글/공감 성공 수
+        self.assertEqual(source.max_items, 300)  # max(target*30, 300): 목표는 실제 댓글/공감 성공 수
+
+    def test_topic_exclusion_skips_normal_delay_and_pause(self):
+        controller, _, _ = self.run_controller(1, 0, blocked_topics=(1,))
+        controller.pacing.wait_excluded_post.assert_called_once()
+        controller.pacing.wait_next_post.assert_called_once()
+        controller.pacing.maybe_pause.assert_called_once()
+
+    def test_comment_exclusion_after_like_keeps_normal_pacing(self):
+        controller, _, _ = self.run_controller(1, 1, new_likes=True)
+        controller.pacing.wait_excluded_post.assert_not_called()
+        self.assertGreaterEqual(controller.pacing.wait_next_post.call_count, 1)
+        self.assertEqual(controller.pacing.maybe_pause.call_count, controller.pacing.wait_next_post.call_count)
 
     def test_effective_action_counts_only_submitted_comment_or_new_like(self):
         keys = set()
@@ -350,7 +406,7 @@ class TestRecommendationPostGuards(unittest.TestCase):
 
     def test_scan_limit_drains_collected_batch(self):
         controller, order, source = self.run_controller(target=2, allowed_after=48, batch=True)
-        self.assertEqual(len(source.examined_keys), 50)
+        self.assertEqual(len(source.examined_keys), 300)
         self.assertEqual(order, [("process", i) for i in range(1, 51)])
         self.assertIn("target_reached", controller.state_mgr.get_state().message)
 
@@ -429,10 +485,12 @@ class TestRecommendationPostGuards(unittest.TestCase):
         self.assertIn("feed_loading_stalled", controller.state_mgr.get_state().message)
 
     def test_controller_stops_at_200_candidates_when_all_excluded(self):
-        controller, order, source = self.run_controller(target=40, allowed_after=200)
-        self.assertEqual(len(source.examined_keys), 200)
-        self.assertEqual(order[-1], ("process", 200))
-        self.assertEqual(controller.pacing.wait_next_post.call_count, 200)
+        controller, order, source = self.run_controller(target=10, allowed_after=300)
+        self.assertEqual(len(source.examined_keys), 300)
+        self.assertEqual(order[-1], ("process", 300))
+        self.assertEqual(controller.pacing.wait_excluded_post.call_count, 300)
+        controller.pacing.wait_next_post.assert_not_called()
+        controller.pacing.maybe_pause.assert_not_called()
         self.assertIn("scan_limit", controller.state_mgr.get_state().message)
 
 

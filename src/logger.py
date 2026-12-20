@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import tempfile
 from datetime import datetime
 from typing import Optional
 
@@ -93,5 +94,8 @@ class BotLogger:
                 pass
 
 
-logger = BotLogger()
+_test_logs = tempfile.TemporaryDirectory(prefix="naver-test-logs-") if (
+    "pytest" in sys.modules or "unittest" in sys.modules
+) else None
+logger = BotLogger(log_dir=_test_logs.name if _test_logs else DEFAULT_LOG_DIR)
 

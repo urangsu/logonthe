@@ -10,6 +10,7 @@ const txtLoopbackPerm = document.getElementById('txtLoopbackPerm');
 const txtDirectProbe = document.getElementById('txtDirectProbe');
 const txtHeartbeatStatus = document.getElementById('txtHeartbeatStatus');
 const txtHeartbeatAge = document.getElementById('txtHeartbeatAge');
+const badgeOverall = document.getElementById('badgeOverall');
 const btnRecover = document.getElementById('btnRecover');
 
 // 1. Check Loopback / Local Network Access Permission directly in foreground
@@ -57,6 +58,7 @@ async function refreshUI() {
   chrome.runtime.sendMessage({ type: 'getRuntimeContract' }, (res) => {
     if (res?.ok && res.data) {
       txtContentBuild.textContent = `${res.data.extensionVersion} (${res.data.runtimeBuild})`;
+      if (badgeOverall) badgeOverall.textContent = res.data.extensionVersion;
     }
   });
 
@@ -85,16 +87,20 @@ async function refreshUI() {
       txtHeartbeatStatus.innerHTML = `<span class="badge badge-warn">${st}</span>`;
     }
 
-    if (typeof probe.data?.heartbeat_age_ms === 'number') {
-      txtHeartbeatAge.textContent = `${probe.data.heartbeat_age_ms}ms`;
+    const ageMs = typeof probe.data?.heartbeatAgeMs === 'number'
+      ? probe.data.heartbeatAgeMs
+      : probe.data?.heartbeat_age_ms;
+    if (typeof ageMs === 'number' && st !== 'heartbeat_never_received') {
+      txtHeartbeatAge.textContent = `${ageMs}ms`;
     } else {
       txtHeartbeatAge.textContent = '-';
     }
   } else {
     if (probe.error === 'permission_denied') {
-      txtDirectProbe.innerHTML = '<span class="badge badge-err">LNA 권한 차단됨</span>';
+      txtDirectProbe.innerHTML = '<span class="badge badge-err">Loopback 권한 차단됨</span>';
     } else {
-      txtDirectProbe.innerHTML = '<span class="badge badge-err">unreachable (앱 미실행)</span>';
+      const detail = probe.msg ? ` (${probe.msg.slice(0, 40)})` : '';
+      txtDirectProbe.innerHTML = `<span class="badge badge-err">unreachable${detail}</span>`;
     }
     txtHeartbeatStatus.innerHTML = '<span class="badge badge-err">bridge_unreachable</span>';
     txtHeartbeatAge.textContent = '-';
@@ -123,8 +129,22 @@ btnRecover.addEventListener('click', async () => {
   btnRecover.textContent = '연결 권한 확인 및 복구 중...';
 
   try {
-    // 1. Explicit foreground probe on user interaction to grant LNA permission
-    await directForegroundProbe();
+    const isTabView = new URLSearchParams(window.location.search).get('tab') === '1';
+    const permState = await queryLoopbackPermission();
+
+    // Chrome action popups cannot anchor native loopback-network permission prompts.
+    // Open this page in a real tab so Chrome can show the Allow prompt in the address bar.
+    if (!isTabView && permState === 'prompt' && chrome?.tabs?.create) {
+      chrome.tabs.create({ url: chrome.runtime.getURL('popup.html?tab=1') });
+      return;
+    }
+
+    // 1. Explicit foreground probe on user interaction to trigger/verify loopback-network permission
+    const probe = await directForegroundProbe();
+    if (!isTabView && !probe.ok && permState !== 'granted' && chrome?.tabs?.create) {
+      chrome.tabs.create({ url: chrome.runtime.getURL('popup.html?tab=1') });
+      return;
+    }
 
     // 2. Request background service worker to ensure all Gemini tabs have live content runtime
     await new Promise((resolve) => {
@@ -134,8 +154,20 @@ btnRecover.addEventListener('click', async () => {
       });
     });
 
+    // 3. Trigger an immediate heartbeat from background service worker
+    const hbRes = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'sendHeartbeatNow' }, (res) => {
+        void chrome.runtime.lastError;
+        resolve(res || null);
+      });
+    });
+
     await new Promise((r) => setTimeout(r, 600));
     await refreshUI();
+
+    if (hbRes && hbRes.ok === false && hbRes.error) {
+      txtHeartbeatStatus.innerHTML = `<span class="badge badge-err">SW오류: ${hbRes.error}</span>`;
+    }
   } finally {
     btnRecover.disabled = false;
     btnRecover.textContent = '로컬 브리지 연결 허용 및 자동 복구';

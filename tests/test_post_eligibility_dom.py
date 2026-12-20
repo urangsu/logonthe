@@ -29,6 +29,20 @@ class TestPostEligibilityDOM(unittest.TestCase):
     def tearDown(self):
         self.page.close()
 
+    def test_card_metrics_only_visible_unambiguous_post_counts(self):
+        href = "https://m.blog.naver.com/abc/123"
+        self.page.set_content(f"""<div id="card"><a href="{href}">후기 900명</a>
+            <span class="buddy__a">1,234명의 이웃</span>
+            <span class="like_count__aa">공감 130</span>
+            <span class="like_count__b" hidden>800</span></div>""")
+        card = self.page.locator("#card")
+        read = lambda: MobileDOMResolver.card_metrics(card, href)
+        self.assertEqual(read(), {"likes": 130, "neighbors": 1234})
+        card.evaluate("""el => el.innerHTML += '<span class="like_count">12</span>'""")
+        self.assertIsNone(read()["likes"])
+        card.evaluate("""el => el.innerHTML += '<a href="https://m.blog.naver.com/b/222">다른 글</a>'""")
+        self.assertEqual(read(), {})
+
     def test_buddy_span_visibility_and_conflict(self):
         self.page.set_content('''<span class="buddy__UnXlf">2,851명의 이웃</span>
             <span class="buddy__hidden" style="display:none">900명의 이웃</span>

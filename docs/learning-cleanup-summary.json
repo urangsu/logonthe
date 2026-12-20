@@ -1,0 +1,13 @@
+{
+  "original": 7630,
+  "reviewed_unique": 79,
+  "excluded": 7551,
+  "decisions_kept": {
+    "adopted": 66,
+    "edited": 13
+  },
+  "with_anchor_in_both": 78,
+  "mean_length": 41.1,
+  "question_ratio": 0.0,
+  "tilde_ratio": 0.28
+}

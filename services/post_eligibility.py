@@ -1,6 +1,7 @@
-"""Recommendation guards, evaluated only for the currently opened post."""
+"""Early rejection from card evidence, followed by full detail checks."""
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
 from urllib.parse import urlparse, parse_qs
 
@@ -82,6 +83,8 @@ class ProfileMetricsReader:
     def __init__(self, run_control=None):
         self.control = run_control
         self.cache = {}
+        self.expires = {}
+        self.cache_hits = 0
         self.lookup_blogs = set()
         self.navigation_count = 0
         self.last_home_blog = None
@@ -121,12 +124,29 @@ class ProfileMetricsReader:
             out["visitors"] = ProfileMetric(value, raw, "detail_profile" if detail else "profile_page", error)
         return out
 
+    def invalidate(self, blog_id, key):
+        owner = (blog_id or "").lower()
+        self.cache.get(owner, {}).pop(key, None)
+        self.expires.pop((owner, key), None)
+        if self.last_home_blog and self.last_home_blog.lower() == owner:
+            self.last_home_blog = None
+
+    def cached(self, blog_id, key):
+        owner = (blog_id or "").lower()
+        metric = self.cache.get(owner, {}).get(key)
+        if metric is None:
+            return None
+        if time.monotonic() >= self.expires[(owner, key)]:
+            self.invalidate(owner, key)
+            return None
+        self.cache_hits += 1
+        return replace(metric, cached=True)
+
     def get(self, detail_page, stats_page, blog_id, need_neighbor, need_visitors):
         required = [k for k, needed in (("neighbors", need_neighbor), ("visitors", need_visitors)) if needed]
         if not required:
             return {}
-        known = self.cache.get(blog_id, {})
-        out = {k: replace(known[k], cached=True) for k in required if k in known}
+        out = {k: metric for k in required if (metric := self.cached(blog_id, k)) is not None}
         missing = [k for k in required if k not in out]
         if not missing:
             return out
@@ -185,8 +205,18 @@ class ProfileMetricsReader:
                 if not self.checkpoint("before_profile_retry"):
                     return out
         for key, metric in out.items():
-            if metric.value is not None or metric.error == "not_public":
-                self.cache.setdefault(blog_id, {})[key] = metric
+            if metric.cached or (metric.value is None and metric.error != "not_public"):
+                continue
+            owner = blog_id.lower()
+            ttl = 600 if key == "neighbors" else 120
+            if metric.error == "not_public":
+                ttl = 30
+            if key == "visitors":
+                now = datetime.now(timezone(timedelta(hours=9)))
+                midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                ttl = min(ttl, (midnight - now).total_seconds())
+            self.cache.setdefault(owner, {})[key] = metric
+            self.expires[(owner, key)] = time.monotonic() + ttl
         return out
 
 
@@ -195,6 +225,41 @@ class PostEligibilityService:
         self.config = config
         self.reader = ProfileMetricsReader(run_control)
         self.decisions = {}
+
+    def precheck(self, post):
+        neighbor_limit = int(self.config.get("recommendation_neighbor_count_max") or 0)
+        if post.neighbor_count is not None:
+            known = self.reader.cache.get((post.blog_id or "").lower(), {}).get("neighbors")
+            if known and known.value != post.neighbor_count:
+                self.reader.invalidate(post.blog_id, "neighbors")
+        checks = [
+            ("neighbors", post.neighbor_count, neighbor_limit),
+            ("likes", post.card_like_count, int(self.config.get("like_count_skip_threshold", 999))
+             if self.config.get("like_popularity_guard_enabled", True) else 0),
+        ]
+        for key, count, limit in checks:
+            if type(count) is not int or limit <= 0:
+                continue
+            if count > limit or (key == "likes" and count == limit):
+                reason = "neighbor_count_exceeded" if key == "neighbors" else "like_count_exceeded"
+                result = PostEligibilityResult(False, reason, {key: {"source": "card", "value": count}})
+                self.decisions[post.key] = result
+                logger.log(f"[POST_ELIGIBILITY] stage=card post={post.key} reason={reason} value={count}")
+                return result
+        limits = {"neighbors": neighbor_limit}
+        if self.config.get("daily_visitor_guard_enabled", True):
+            limits["visitors"] = int(self.config.get("daily_visitor_skip_threshold", 10000))
+        for key, limit in limits.items():
+            if key == "neighbors" and (limit <= 0 or post.neighbor_count is not None):
+                continue
+            metric = self.reader.cached(post.blog_id, key)
+            if metric and metric.value is not None and metric.value > limit:
+                reason = "neighbor_count_exceeded" if key == "neighbors" else "daily_visitors_exceeded"
+                result = PostEligibilityResult(False, reason, {key: vars(metric)})
+                self.decisions[post.key] = result
+                logger.log(f"[POST_ELIGIBILITY] stage=cache post={post.key} reason={reason}")
+                return result
+        return None
 
     def evaluate(self, detail_page, stats_page, post):
         cfg = self.config

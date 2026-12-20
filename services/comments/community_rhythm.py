@@ -1169,6 +1169,13 @@ class CommentDraftInspector:
 
         # 2-1. 본문에 없는 식감 추측 검사
         if norm_excerpt:
+            taste_guarantee = re.search(r"(?:국물|육수|맛|식감|풍미)[^.!?\n]{0,12}보장", normalized)
+            if not is_user_edit and taste_guarantee and taste_guarantee.group() not in norm_excerpt:
+                return DraftInspectionResult(
+                    passed=False, stage=2, code="unsupported_taste",
+                    matched=taste_guarantee.group(),
+                    feedback="손님 수나 메뉴만 보고 맛을 보장하지 말고, 글에 드러난 선택이나 장면에 반응해 주세요.",
+                )
             # Orthographic variants are evidence, not invented sensory details.
             texture_excerpt = norm_excerpt.replace("바사삭", "바삭")
             for tex_word in cls.UNVERIFIED_TEXTURE_WORDS:

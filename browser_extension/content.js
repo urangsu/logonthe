@@ -29,7 +29,7 @@
     '[data-test-id="model-response"]', '.response-container-content', 'message-content', '.model-response-text'
   ].join(', ');
   let runtimeContract = {
-    extensionVersion: '13.2.9', runtimeBuild: '13.2.9-reuse-chat-v1', protocolVersion: 3, bridgeSchemaVersion: 2
+    extensionVersion: '13.2.9', runtimeBuild: '13.2.9-focus-diagnostics-v3', protocolVersion: 3, bridgeSchemaVersion: 2
   };
   const ROUTE_ALLOCATION_GRACE_MS = 11000;
 
@@ -900,7 +900,8 @@
       return await new Promise(resolve => {
         let settled = false;
         const finish = result => { if (!settled) { settled = true; clearTimeout(timer); resolve(result); } };
-        const timer = setTimeout(() => finish({ clicked: false, error: 'submission_transport_unknown' }), 4000);
+        // Foreground recovery can take 5s; keep its acknowledgment channel open.
+        const timer = setTimeout(() => finish({ clicked: false, error: 'submission_transport_unknown' }), 7500);
         try {
           chrome.runtime.sendMessage({ type: 'NFA_SUBMIT_PAGE_WORLD', requestId: rid,
             expectedPath: location.pathname,

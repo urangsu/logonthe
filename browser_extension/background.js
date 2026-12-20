@@ -5,6 +5,10 @@ let runtimeContractCache = null;
 const injectionInFlight = new Map();
 let isTransportLoopRunning = false;
 let lastHeartbeatSentAt = 0;
+let lastHeartbeatError = '';
+let heartbeatInFlight = null;
+const HEARTBEAT_ALARM_NAME = 'nfa_heartbeat_keepalive';
+const HEARTBEAT_INTERVAL_MS = 5000;
 
 async function getRuntimeContract() {
   if (runtimeContractCache) return runtimeContractCache;
@@ -38,14 +42,22 @@ async function bridgeFetch(path, method = 'GET', body = null, timeoutMs = 20000)
   }
 }
 
-async function pingRuntime(tabId) {
+async function pingRuntime(tabId, timeoutMs = 2000) {
   return new Promise(resolve => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: 'ping_timeout' }), timeoutMs);
     try {
       chrome.tabs.sendMessage(tabId, { type: 'NFA_RUNTIME_PING' }, response => {
         if (chrome.runtime.lastError || !response?.alive) {
-          resolve({ ok: false, error: chrome.runtime.lastError?.message || 'no_response' });
+          finish({ ok: false, error: chrome.runtime.lastError?.message || 'no_response' });
         } else {
-          resolve({
+          finish({
             ok: true,
             build: response.build,
             status: response.status,
@@ -59,7 +71,7 @@ async function pingRuntime(tabId) {
         }
       });
     } catch (e) {
-      resolve({ ok: false, error: String(e?.message || e) });
+      finish({ ok: false, error: String(e?.message || e) });
     }
   });
 }
@@ -67,18 +79,27 @@ async function pingRuntime(tabId) {
 async function ensureGeminiRuntime(tabId) {
   if (typeof tabId !== 'number') return { ok: false, status: 'missing_tab_id' };
   if (injectionInFlight.has(tabId)) return injectionInFlight.get(tabId);
-  const task = (async () => {
-    const contract = await getRuntimeContract();
-    const ping = await pingRuntime(tabId);
-    if (ping.ok && ping.build === contract.runtimeBuild) return { ok: true, status: 'already_loaded', build: ping.build };
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-    await new Promise(resolve => setTimeout(resolve, 300));
-    const verify = await pingRuntime(tabId);
-    return verify.ok
-      ? { ok: true, status: 'injected', build: verify.build }
-      : { ok: false, status: 'injected_unverified', error: verify.error };
-  })().catch(error => ({ ok: false, status: 'inject_failed', error: String(error?.message || error) }))
-    .finally(() => injectionInFlight.delete(tabId));
+  let timeoutId;
+  const task = Promise.race([
+    (async () => {
+      const contract = await getRuntimeContract();
+      const ping = await pingRuntime(tabId);
+      if (ping.ok && ping.build === contract.runtimeBuild) return { ok: true, status: 'already_loaded', build: ping.build };
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const verify = await pingRuntime(tabId);
+      return verify.ok
+        ? { ok: true, status: 'injected', build: verify.build }
+        : { ok: false, status: 'injected_unverified', error: verify.error };
+    })(),
+    new Promise(resolve => {
+      timeoutId = setTimeout(() => resolve({ ok: false, status: 'inject_timeout', error: 'inject_timeout' }), 4000);
+    })
+  ]).catch(error => ({ ok: false, status: 'inject_failed', error: String(error?.message || error) }))
+    .finally(() => {
+      clearTimeout(timeoutId);
+      injectionInFlight.delete(tabId);
+    });
   injectionInFlight.set(tabId, task);
   return task;
 }
@@ -99,6 +120,7 @@ async function findActiveGeminiRuntime(targetTabId = null) {
   const contract = await getRuntimeContract();
   for (const tab of tabs) {
     if (typeof tab.id !== 'number') continue;
+    if (tab.discarded) continue;
     if (targetTabId !== null && tab.id !== targetTabId) continue;
     let ping = await pingRuntime(tab.id);
     if (!ping.ok || ping.build !== contract.runtimeBuild) {
@@ -110,8 +132,9 @@ async function findActiveGeminiRuntime(targetTabId = null) {
   return null;
 }
 
-async function startHeartbeatLoop() {
-  while (true) {
+async function sendHeartbeatOnce() {
+  if (heartbeatInFlight) return heartbeatInFlight;
+  heartbeatInFlight = (async () => {
     try {
       const contract = await getRuntimeContract();
       const activeRuntime = await findActiveGeminiRuntime();
@@ -149,8 +172,33 @@ async function startHeartbeatLoop() {
         busyDeadlineAt: activeRuntime?.ping.busyDeadlineAt || null
       }, 5000);
       lastHeartbeatSentAt = now;
-    } catch (_) {}
-    await new Promise(r => setTimeout(r, 10000));
+      lastHeartbeatError = '';
+      return { ok: true, sentAt: now, status: activeRuntime ? (activeRuntime.ping.status || 'ready') : 'gemini_tab_not_found' };
+    } catch (error) {
+      const errMsg = String(error?.message || error || 'heartbeat_failed');
+      if (errMsg !== lastHeartbeatError) {
+        console.warn('[GEMINI][BACKGROUND] heartbeat failed:', errMsg);
+      }
+      lastHeartbeatError = errMsg;
+      return { ok: false, error: errMsg };
+    } finally {
+      heartbeatInFlight = null;
+    }
+  })();
+  return heartbeatInFlight;
+}
+
+function ensureHeartbeatAlarm() {
+  try {
+    chrome.alarms?.create?.(HEARTBEAT_ALARM_NAME, { periodInMinutes: 0.5 });
+  } catch (_) {}
+}
+
+async function startHeartbeatLoop() {
+  ensureHeartbeatAlarm();
+  while (true) {
+    await sendHeartbeatOnce();
+    await new Promise(r => setTimeout(r, HEARTBEAT_INTERVAL_MS));
   }
 }
 
@@ -271,48 +319,122 @@ async function ensureGeminiForeground(tabId) {
   let timer;
   let timedOut = false;
   let stage = 'lookup_tab';
-  const timeoutError = () => ({ ok: false, error: 'gemini_foreground_unavailable', stage, detail: 'foreground_timeout' });
+  const startedAt = Date.now();
+  const diagnostic = { activationAttempts: 1 };
+  const trace = [];
+  let lastObservation;
+  let targetWindowId;
+  let pendingApi = null;
+  const record = event => {
+    if (timedOut) return;
+    trace.push(`${Date.now() - startedAt}ms:${event}`);
+    if (trace.length > 16) trace.shift();
+  };
+  const onFocusChanged = id => record(id === -1 ? 'window:none' :
+    targetWindowId === undefined ? 'window:target_unknown' :
+    id === targetWindowId ? 'window:target' : 'window:other');
+  const evidence = () => ({ ...diagnostic, elapsedMs: Date.now() - startedAt, pendingApi, focusTrace: trace.join(' | ') });
+  const timeoutError = () => ({ ok: false, error: 'gemini_foreground_unavailable', stage, detail: 'foreground_timeout', ...evidence() });
   const activate = async () => {
+    pendingApi = 'tabs.get';
     const tab = await chrome.tabs.get(tabId);
     if (timedOut) return timeoutError();
     if (!/^https:\/\/gemini\.google\.com(?:\/|$)/.test(tab.url || '') || !Number.isInteger(tab.windowId)) {
-      return { ok: false, error: 'invalid_gemini_tab' };
+      return { ok: false, error: 'invalid_gemini_tab', stage, detail: 'invalid_target', ...evidence(), pendingApi: null };
     }
+    targetWindowId = tab.windowId;
     stage = 'lookup_window';
+    pendingApi = 'windows.get';
     const win = await chrome.windows.get(tab.windowId);
     if (timedOut) return timeoutError();
     stage = 'restore_window';
+    record(`initial:active=${tab.active},focused=${win.focused},state=${win.state}`);
+    pendingApi = 'windows.update:restore';
     if (win.state === 'minimized') await chrome.windows.update(tab.windowId, { state: 'normal' });
     if (timedOut) return timeoutError();
     stage = 'activate_tab';
+    pendingApi = 'tabs.update';
     await chrome.tabs.update(tabId, { active: true, autoDiscardable: false });
     if (timedOut) return timeoutError();
     stage = 'focus_window';
+    pendingApi = 'windows.update:focus';
     await chrome.windows.update(tab.windowId, { focused: true });
     if (timedOut) return timeoutError();
     stage = 'verify_focus';
+    record('activation:1:ack');
     while (!timedOut) {
+      pendingApi = 'tabs.get';
       const current = await chrome.tabs.get(tabId);
       if (timedOut) return timeoutError();
+      pendingApi = 'windows.get';
       const currentWindow = await chrome.windows.get(tab.windowId);
       if (timedOut) return timeoutError();
       if (current.windowId !== tab.windowId || !/^https:\/\/gemini\.google\.com(?:\/|$)/.test(current.url || '')) {
-        return { ok: false, error: 'invalid_gemini_tab', stage, detail: 'target_changed' };
+        return { ok: false, error: 'invalid_gemini_tab', stage, detail: 'target_changed', ...evidence(), pendingApi: null };
       }
+      Object.assign(diagnostic, { tabActive: current.active, windowFocused: currentWindow.focused, windowState: currentWindow.state });
       if (current.active && currentWindow.focused) return { ok: true, error: '' };
+      if (current.active && chrome.scripting?.executeScript) {
+        try {
+          pendingApi = 'scripting.executeScript:focus_probe';
+          const results = await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [0] },
+            func: () => ({ url: location.href, visibilityState: document.visibilityState, documentFocused: document.hasFocus() }),
+          });
+          if (timedOut) return timeoutError();
+          const actual = results[0]?.result;
+          diagnostic.visibilityState = actual?.visibilityState;
+          diagnostic.documentFocused = actual?.documentFocused;
+          // A focused visible document is stronger evidence than a stale window flag.
+          if (actual?.url === current.url && actual.visibilityState === 'visible' && actual.documentFocused === true) {
+            return { ok: true, error: '', evidence: 'document_focus', ...diagnostic };
+          }
+        } catch (error) {
+          diagnostic.probeError = String(error?.message || error).slice(0, 120);
+          diagnostic.visibilityState = undefined;
+          diagnostic.documentFocused = undefined;
+        }
+      } else {
+        diagnostic.visibilityState = undefined;
+        diagnostic.documentFocused = undefined;
+      }
+      if (timedOut) return timeoutError();
+      pendingApi = null;
+      const observation = `tab:${current.active},window:${currentWindow.focused}:${currentWindow.state},document:${diagnostic.visibilityState ?? 'unknown'}:${diagnostic.documentFocused ?? 'unknown'}`;
+      if (observation !== lastObservation) {
+        record(observation);
+        lastObservation = observation;
+      }
+      if (diagnostic.activationAttempts === 1 && Date.now() - startedAt >= 1000) {
+        diagnostic.activationAttempts = 2;
+        stage = 'reactivate_tab';
+        record('activation:2:start');
+        pendingApi = 'tabs.update';
+        await chrome.tabs.update(tabId, { active: true, autoDiscardable: false });
+        if (timedOut) return timeoutError();
+        stage = 'refocus_window';
+        pendingApi = 'windows.update:focus';
+        await chrome.windows.update(tab.windowId, { focused: true });
+        if (timedOut) return timeoutError();
+        stage = 'verify_focus';
+        pendingApi = null;
+        record('activation:2:ack');
+      }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     return timeoutError();
   };
   try {
+    chrome.windows.onFocusChanged?.addListener(onFocusChanged);
     return await Promise.race([
       activate(),
-      new Promise(resolve => { timer = setTimeout(() => { timedOut = true; resolve(timeoutError()); }, 2500); }),
+      new Promise(resolve => { timer = setTimeout(() => { timedOut = true; resolve(timeoutError()); }, 5000); }),
     ]);
   } catch (error) {
-    return { ok: false, error: 'gemini_foreground_unavailable', stage, detail: String(error?.message || error).slice(0, 200) };
+    return { ok: false, error: 'gemini_foreground_unavailable', stage, detail: String(error?.message || error).slice(0, 200), ...evidence() };
   } finally {
     clearTimeout(timer);
+    chrome.windows.onFocusChanged?.removeListener(onFocusChanged);
   }
 }
 
@@ -336,10 +458,16 @@ function submitMarkedPrompt(requestId, expectedPath, expectedText, deadlineAtMs)
   return { clicked: true, keyed: false, world: 'MAIN' };
 }
 
-async function reportForegroundFailure(requestId, tabId, foreground) {
+async function reportForegroundFailure(requestId, tabId, foreground, focusPhase) {
   await bridgeFetch('/v1/event', 'POST', {
     type: 'FOREGROUND_FAILED', rid: requestId, tabId,
     error: foreground.error, stage: foreground.stage, detail: foreground.detail,
+    tabActive: foreground.tabActive, windowFocused: foreground.windowFocused,
+    windowState: foreground.windowState, visibilityState: foreground.visibilityState,
+    documentFocused: foreground.documentFocused, activationAttempts: foreground.activationAttempts,
+    probeError: foreground.probeError,
+    focusPhase, elapsedMs: foreground.elapsedMs, pendingApi: foreground.pendingApi,
+    focusTrace: foreground.focusTrace,
   }, 1000).catch(() => {});
 }
 
@@ -357,7 +485,7 @@ async function submitInPageWorld(message, sender) {
   const pending = Promise.resolve().then(async () => {
     const foreground = await ensureGeminiForeground(meta.tabId);
     if (!foreground.ok) {
-      await reportForegroundFailure(rid, meta.tabId, foreground);
+      await reportForegroundFailure(rid, meta.tabId, foreground, 'before_submit');
       return { clicked: false, error: foreground.error };
     }
     if (cancelledRequestIds.has(rid) || inFlightCommandResolvers.get(rid) !== inFlight || Date.now() >= meta.generationDeadlineAtMs) {
@@ -528,7 +656,7 @@ async function runCommandCycle() {
   } catch (_) { return; }
   const foreground = await ensureGeminiForeground(activeRuntime.tabId);
   if (!foreground.ok) {
-    await reportForegroundFailure(command.requestId, activeRuntime.tabId, foreground);
+    await reportForegroundFailure(command.requestId, activeRuntime.tabId, foreground, 'before_prepare');
     await bridgeFetch('/v1/result', 'POST', { requestId: command.requestId, postKey: command.postKey, navigationVersion: command.navigationVersion, status: 'failed', text: '', error: foreground.error }, 10000).catch(() => {});
     return;
   }
@@ -647,11 +775,25 @@ async function diagnose() {
   catch (error) { return { ok: false, status: 'loopback_bridge_unreachable', error: String(error?.message || error), injection }; }
 }
 
-chrome.runtime?.onInstalled?.addListener?.(() => { ensureAllGeminiTabs().catch(() => {}); });
-chrome.runtime?.onStartup?.addListener?.(() => { ensureAllGeminiTabs().catch(() => {}); });
+chrome.alarms?.onAlarm?.addListener?.((alarm) => {
+  if (alarm?.name === HEARTBEAT_ALARM_NAME) {
+    startTransportEngine().catch(() => {});
+    sendHeartbeatOnce().catch(() => {});
+  }
+});
+chrome.runtime?.onInstalled?.addListener?.(() => {
+  ensureHeartbeatAlarm();
+  ensureAllGeminiTabs().then(() => sendHeartbeatOnce()).catch(() => {});
+});
+chrome.runtime?.onStartup?.addListener?.(() => {
+  ensureHeartbeatAlarm();
+  ensureAllGeminiTabs().then(() => sendHeartbeatOnce()).catch(() => {});
+});
 chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
   const url = changeInfo.url || tab.url || '';
-  if ((changeInfo.status === 'complete' || changeInfo.url) && /^https:\/\/gemini\.google\.com\//.test(url)) ensureGeminiRuntime(tabId).catch(() => {});
+  if ((changeInfo.status === 'complete' || changeInfo.url) && /^https:\/\/gemini\.google\.com\//.test(url)) {
+    ensureGeminiRuntime(tabId).then(() => sendHeartbeatOnce()).catch(() => {});
+  }
 });
 if (!globalThis.__NFA_SKIP_AUTO_START__) {
   startTransportEngine().catch(() => {});
@@ -662,10 +804,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getRuntimeContract().then(data => sendResponse({ ok: true, data })).catch(error => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
+  if (message?.type === 'sendHeartbeatNow') {
+    ensureHeartbeatAlarm();
+    startTransportEngine().catch(() => {});
+    sendHeartbeatOnce().then(data => sendResponse(data)).catch(error => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
   if (message?.type === 'ensureGeminiRuntime' || message?.type === 'reconnectGemini') {
+    ensureHeartbeatAlarm();
+    startTransportEngine().catch(() => {});
     const tabId = sender.tab?.id;
-    if (tabId) ensureGeminiRuntime(tabId).then(data => sendResponse(data)).catch(error => sendResponse({ ok: false, status: 'inject_failed', error: String(error?.message || error) }));
-    else ensureAllGeminiTabs().then(data => sendResponse({ ok: true, data })).catch(error => sendResponse({ ok: false, status: 'inject_failed', error: String(error?.message || error) }));
+    const ensureTask = tabId
+      ? ensureGeminiRuntime(tabId)
+      : ensureAllGeminiTabs().then(data => ({ ok: true, data }));
+    ensureTask
+      .then(async (res) => {
+        await sendHeartbeatOnce().catch(() => {});
+        sendResponse(res);
+      })
+      .catch(error => sendResponse({ ok: false, status: 'inject_failed', error: String(error?.message || error) }));
     return true;
   }
   if (message?.type === 'diagnoseExtension') {
@@ -724,4 +881,4 @@ globalThis.__NFA_BACKGROUND__ = {
   bridgeFetch,
   runCommandCycle
 };
-Object.assign(globalThis.__NFA_BACKGROUND__, { submitMarkedPrompt, submitInPageWorld, inFlightCommandResolvers, ensureGeminiForeground });
+Object.assign(globalThis.__NFA_BACKGROUND__, { submitMarkedPrompt, submitInPageWorld, inFlightCommandResolvers, ensureGeminiForeground, sendHeartbeatOnce, ensureHeartbeatAlarm });

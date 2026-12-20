@@ -109,9 +109,8 @@ class EngagementAuditStore:
         return path
 
     @classmethod
-    def save_summary(cls, report: Dict[str, Any], output_dir: Optional[str] = None) -> str:
+    def _summary_table(cls, report):
         applicants = report.get("target_scope") == "applicants"
-        path = cls.output_path(output_dir, report.get("target_scope", "buddies"))
         fieldnames = ["신청일" if key == "추가일" and applicants else key for key in BUDDY_FIELDNAMES_MASTER]
         rows = [cls.format_master_row(item) for item in report.get("master_buddies", [])]
         colors = [item.get("highlight", "") for item in report.get("master_buddies", [])]
@@ -130,8 +129,57 @@ class EngagementAuditStore:
                     if count else ("댓글 없음" if complete else "확인 불가")
                 )
                 rows.append(row)
+        return fieldnames, rows, colors
+
+    @classmethod
+    def save_summary(cls, report: Dict[str, Any], output_dir: Optional[str] = None, *, include_xlsx: bool = True) -> str:
+        path = cls.output_path(output_dir, report.get("target_scope", "buddies"))
+        fieldnames, rows, colors = cls._summary_table(report)
         cls._write_csv(path, fieldnames, rows)
-        cls._save_xlsx(path, fieldnames, rows, colors)
+        if include_xlsx:
+            cls._save_xlsx(path, fieldnames, rows, colors)
+        return path
+
+    @classmethod
+    def save_workbook(cls, reports: List[Dict[str, Any]], output_dir: Optional[str] = None) -> str:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment
+
+        directory = os.path.dirname(cls.output_path(output_dir))
+        path = os.path.join(directory, f"engagement_summary_{time.strftime('%Y%m%d')}.xlsx")
+        wb = Workbook()
+        wb.remove(wb.active)
+        for report in reports:
+            applicants = report.get("target_scope") == "applicants"
+            ws = wb.create_sheet("서로이웃 신청자" if applicants else "기존 이웃")
+            headers, rows, colors = cls._summary_table(report)
+            ws.append(headers)
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="334155")
+                cell.alignment = Alignment(vertical="center")
+            ws.row_dimensions[1].height = 26
+            for row, color in zip(rows, colors):
+                ws.append([cls._safe_cell(row.get(key, "")) for key in headers])
+                if color in HIGHLIGHT_FILLS:
+                    fill, font = HIGHLIGHT_FILLS[color]
+                    for cell in ws[ws.max_row]:
+                        cell.fill = PatternFill("solid", fgColor=fill)
+                        cell.font = Font(bold=True, color=font)
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            for index, name in enumerate(headers, 1):
+                width = {"닉네임": 24, "블로그ID": 26, "블로그링크": 60, "확인 상태": 32, "확인 시각": 24}.get(name, max(16, len(name) * 2 + 4))
+                ws.column_dimensions[ws.cell(1, index).column_letter].width = width
+        fd, tmp = tempfile.mkstemp(prefix=".engagement-", suffix=".xlsx", dir=directory)
+        os.close(fd)
+        try:
+            wb.save(tmp)
+            os.replace(tmp, path)
+        finally:
+            wb.close()
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         return path
 
     @classmethod

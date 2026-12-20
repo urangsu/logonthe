@@ -13,6 +13,7 @@ class PacingKind(str, Enum):
     PAGE_SETTLE = "page_settle"
     PRE_LIKE = "pre_like"
     POST_LIKE = "post_like"
+    EXCLUDED_POST = "excluded_post"
     NEXT_POST = "next_post"
     PAUSE = "pause"
 
@@ -137,6 +138,11 @@ class PacingService:
 
     def wait_post_like(self) -> PacingResult:
         return self._wait_named(PacingKind.POST_LIKE, "post_like_delay_min", "post_like_delay_max", 2.0, 5.0)
+
+    def wait_excluded_post(self) -> PacingResult:
+        return self._wait_named(
+            PacingKind.EXCLUDED_POST, "excluded_post_delay_min", "excluded_post_delay_max", 0.3, 0.8
+        )
 
     def wait_next_post(self) -> PacingResult:
         """한 글 처리가 완료된 후 다음 글로 이동하기 전 대기"""

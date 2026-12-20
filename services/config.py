@@ -46,6 +46,8 @@ DEFAULT_CONFIG_V2: Dict[str, Any] = {
     "post_like_delay_max": 5.0,
     "next_post_delay_min": 2.0,
     "next_post_delay_max": 5.0,
+    "excluded_post_delay_min": 0.3,
+    "excluded_post_delay_max": 0.8,
     "random_pause_enabled": True,
     "random_pause_chance": 0.10,
     "random_pause_min": 8.0,

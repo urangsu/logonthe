@@ -36,3 +36,12 @@ def test_access_rejection_and_unknown_schema_are_not_empty_success():
     with pytest.raises(RuntimeError):
         comment_texts({"unexpected": []})
     assert summarize([])["median_characters"] is None
+
+
+def test_restricted_rows_and_link_only_rows_do_not_count_as_reactions():
+    hidden = "비회원은 작성한 지 1시간 이내의 댓글은 읽을 수 없습니다"
+    rows = [{"ct": hidden}, {"ct": "https://example.org"}, {"ct": "☞12덬 오 좋네요～"}]
+    assert comment_texts({"comment_list": rows[:2]}) == []
+    texts = comment_texts({"comment_list": rows})
+    assert texts == ["오 좋네요～"]
+    assert summarize(texts)["tilde"] == 1

@@ -476,7 +476,16 @@ class GeminiExtensionBridge:
                 return self._build_preflight(False, status, message=f"Gemini bridge server unavailable: {self.bridge_server_error}")
 
             if not self._ever_seen_heartbeat:
-                return self._build_preflight(False, "heartbeat_never_received", message="Gemini extension heartbeat never received")
+                return self._build_preflight(
+                    False,
+                    "heartbeat_never_received",
+                    message=(
+                        "Gemini extension heartbeat never received. "
+                        "Chrome 우측 상단 확장 프로그램 팝업(Naver Assistant Gemini Bridge)을 열어 "
+                        "'로컬 브리지 연결 허용 및 자동 복구'를 눌러 로컬 네트워크 권한을 허용하고, "
+                        "gemini.google.com 탭이 열려 있는지 확인한 뒤 다시 시작하세요."
+                    ),
+                )
 
             age_sec = time.time() - self._heartbeat_at
             age_ms = int(age_sec * 1000)
@@ -485,7 +494,8 @@ class GeminiExtensionBridge:
             if not fresh:
                 return self._build_preflight(
                     False, "heartbeat_stale", self._heartbeat_title, self._heartbeat_url,
-                    f"Gemini heartbeat stale (age: {age_sec:.1f}s)", age_ms
+                    f"Gemini heartbeat stale (age: {age_sec:.1f}s). 확장 프로그램이 응답하지 않습니다: "
+                    "Gemini 탭(gemini.google.com)이 열린 Chrome에서 확장 프로그램을 새로고침하고 Gemini 탭을 새로고침한 뒤 다시 시작하세요.", age_ms
                 )
 
             version_ok = not self._expected_extension_version or self._extension_version == self._expected_extension_version
@@ -1114,7 +1124,12 @@ class GeminiBridgeHTTPServer:
                             "selectedClass", "ariaLabel", "iconText",
                             "world", "error", "visibilityState", "documentFocused",
                             "tabId", "stage", "detail",
+                            "tabActive", "windowFocused", "windowState", "activationAttempts", "probeError",
+                            "focusPhase", "pendingApi", "focusTrace",
                         ) if key in payload}
+                        if "focusTrace" in fields:
+                            trace = fields["focusTrace"]
+                            fields["focusTrace"] = trace[:2048] if isinstance(trace, str) else None
                         logger.log(f"[GEMINI][{ev_type}] " + json.dumps(fields, ensure_ascii=False))
                     elif ev_type == "RESPONSE_TURN_BOUND":
                         logger.log(

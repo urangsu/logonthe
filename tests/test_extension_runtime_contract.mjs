@@ -211,6 +211,57 @@ test('FOREGROUND: wait for delayed OS focus without issuing another activation',
   assert.strictEqual(updates, 1);
 });
 
+test('FOREGROUND: actual focused document can confirm stale Chrome window flags', async () => {
+  const { background, context } = loadRealBackgroundJs();
+  context.chrome.windows.get = async id => ({ id, state: 'normal', focused: false });
+  context.chrome.scripting = { executeScript: async options => {
+    assert.strictEqual(options.target.tabId, 7);
+    return [{ result: { url: 'https://gemini.google.com/app', visibilityState: 'visible', documentFocused: true } }];
+  } };
+  const result = await background.ensureGeminiForeground(7);
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.evidence, 'document_focus');
+});
+
+test('FOREGROUND: one bounded activation retry recovers a stolen focus', async () => {
+  const { background, context } = loadRealBackgroundJs();
+  let updates = 0;
+  context.chrome.windows.get = async id => ({ id, state: 'normal', focused: updates >= 2 });
+  context.chrome.windows.update = async () => { updates++; };
+  context.chrome.scripting = { executeScript: async () => [{ result: { url: 'https://gemini.google.com/app', visibilityState: 'visible', documentFocused: false } }] };
+  const result = await background.ensureGeminiForeground(7);
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(updates, 2);
+});
+
+test('FOREGROUND: timeout preserves real focus evidence and never accepts hidden documents', async () => {
+  const { background, context } = loadRealBackgroundJs();
+  let expire;
+  let focusListener;
+  context.chrome.windows.onFocusChanged = {
+    addListener: listener => { focusListener = listener; },
+    removeListener: listener => { assert.strictEqual(listener, focusListener); focusListener = null; },
+  };
+  context.setTimeout = callback => { expire ||= callback; return 1; };
+  context.clearTimeout = () => {};
+  context.chrome.windows.get = async id => ({ id, state: 'normal', focused: false });
+  context.chrome.scripting = { executeScript: async () => [{ result: { url: 'https://gemini.google.com/app', visibilityState: 'hidden', documentFocused: false } }] };
+  const pending = background.ensureGeminiForeground(7);
+  for (let n = 0; n < 25; n++) await Promise.resolve();
+  focusListener?.(-1);
+  expire();
+  const result = await pending;
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.tabActive, true);
+  assert.strictEqual(result.windowFocused, false);
+  assert.strictEqual(result.visibilityState, 'hidden');
+  assert.strictEqual(result.documentFocused, false);
+  assert.match(result.focusTrace, /window:none/);
+  assert.match(result.focusTrace, /document:hidden:false/);
+  assert.strictEqual(result.pendingApi, null);
+  assert.strictEqual(focusListener, null);
+});
+
 test('FOREGROUND: expose failed API stage without clicking or hiding its cause', async () => {
   const { background, context } = loadRealBackgroundJs();
   context.chrome.tabs.update = async () => { throw new Error('Tabs cannot be edited right now (user may be dragging a tab).'); };
@@ -291,6 +342,24 @@ test('HANDOFF: executeCore preserves a pre-existing composer draft without click
   const result = await f.runtime.executeCore({ requestId: 'occupied', prompt: 'new prompt' }, { deadlineAtMs: Date.now() + 2000 });
   assert.strictEqual(result.error, 'fresh_chat_not_verified');
   assert.strictEqual(f.editorEl.innerText, 'existing draft');
+  assert.strictEqual(f.clicks(), 0);
+});
+
+test('HANDOFF: page-world acknowledgment remains valid beyond four-second foreground recovery', async () => {
+  const f = makeSendFixture();
+  let dispatches = 0;
+  const original = f.context.chrome.runtime.sendMessage;
+  f.context.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === 'NFA_SUBMIT_PAGE_WORLD') {
+      dispatches++;
+      setTimeout(() => callback({ clicked: false, error: 'foreground_probe_failed' }), 4500);
+      return;
+    }
+    original(message, callback);
+  };
+  const result = await f.runtime.executeCore({ requestId: 'delayed_ack', prompt: 'original prompt' }, { deadlineAtMs: Date.now() + 10000 });
+  assert.strictEqual(result.error, 'foreground_probe_failed');
+  assert.strictEqual(dispatches, 1);
   assert.strictEqual(f.clicks(), 0);
 });
 
@@ -3395,4 +3464,86 @@ test('SEND-HARDEN-012: Evidence lost for >= 5s with composer empty emits send_st
 
   assert.strictEqual(res.status, 'failed');
   assert.strictEqual(res.error, 'send_state_lost');
+});
+
+test('HEARTBEAT-KEEPALIVE-001: manifest declares alarms and background registers keepalive + immediate heartbeat', async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../browser_extension/manifest.json'), 'utf8'));
+  assert.ok(manifest.permissions.includes('alarms'), 'manifest.json must declare alarms permission');
+
+  const alarmsCreated = [];
+  const heartbeatPosts = [];
+  let messageHandler = null;
+  let alarmHandler = null;
+  const contract = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../browser_extension/runtime_contract.json'), 'utf8'));
+
+  const ctx = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    Set,
+    Map,
+    Promise,
+    AbortController,
+    __NFA_SKIP_AUTO_START__: true,
+    chrome: {
+      alarms: {
+        create: (name, info) => alarmsCreated.push({ name, info }),
+        onAlarm: { addListener: (fn) => { alarmHandler = fn; } },
+      },
+      runtime: {
+        getURL: (p) => `chrome-extension://test/${p}`,
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        lastError: null,
+      },
+      tabs: {
+        query: async () => [{ id: 101, url: 'https://gemini.google.com/app' }],
+        sendMessage: (tabId, msg, cb) => {
+          if (msg?.type === 'NFA_RUNTIME_PING') {
+            cb({ alive: true, build: contract.runtimeBuild, status: 'ready', title: 'Google Gemini', url: 'https://gemini.google.com/app' });
+          } else {
+            cb({ ok: true });
+          }
+        },
+        onUpdated: { addListener: () => {} },
+      },
+      scripting: { executeScript: async () => [] },
+    },
+    fetch: async (url, opts) => {
+      if (String(url).includes('runtime_contract.json')) {
+        return { ok: true, status: 200, json: async () => contract };
+      }
+      if (String(url).endsWith('/v1/heartbeat')) {
+        heartbeatPosts.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (String(url).endsWith('/v1/status')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'ready', activeRequestId: null }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(backgroundJsCode, ctx);
+
+  // Exercise one heartbeat without starting the permanent long-poll worker.
+  vm.runInContext('isTransportLoopRunning = true', ctx);
+  ctx.__NFA_BACKGROUND__.ensureHeartbeatAlarm();
+  assert.strictEqual(alarmsCreated.length, 1);
+  assert.strictEqual(alarmsCreated[0].name, 'nfa_heartbeat_keepalive');
+  assert.strictEqual(alarmsCreated[0].info.periodInMinutes, 0.5);
+
+  const hbRes = await new Promise((resolve) => {
+    messageHandler({ type: 'sendHeartbeatNow' }, {}, resolve);
+  });
+  assert.strictEqual(hbRes.ok, true);
+  assert.strictEqual(heartbeatPosts.length >= 1, true);
+  assert.strictEqual(heartbeatPosts[0].status, 'ready');
+  assert.strictEqual(typeof alarmHandler, 'function');
 });

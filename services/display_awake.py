@@ -13,6 +13,23 @@ class DisplayAwakeGuard:
         self._process = None
         self._lock = threading.Lock()
 
+    @staticmethod
+    def wake_display():
+        """Request display wake only; this cannot unlock an authenticated session."""
+        if sys.platform != "darwin":
+            return False
+        try:
+            subprocess.run(
+                ["/usr/bin/caffeinate", "-u", "-t", "1"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=3, check=True,
+            )
+            logger.log("[POWER][DISPLAY_WAKE_REQUESTED] unlock=false")
+            return True
+        except (OSError, subprocess.SubprocessError) as error:
+            logger.log(f"[POWER][DISPLAY_WAKE_FAILED] {error}", "WARNING")
+            return False
+
     def start(self):
         if sys.platform != "darwin":
             return False

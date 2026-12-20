@@ -266,40 +266,61 @@ class FeedController:
                 check_page = self.session.get_detail_page()
                 allocated_page = True
 
-            for post_key, post_data in list(unconfirmed.items()):
+            unconfirmed_items = list(unconfirmed.items())
+            for idx, (post_key, post_data) in enumerate(unconfirmed_items):
                 if self.stop_event and self.stop_event.is_set():
                     break
+                if self.run_control:
+                    self.run_control.checkpoint("recovery_post")
                 url = post_data.get("url")
                 if not url:
                     continue
                 expected_text = (post_data.get("comment", {}).get("submitted_text") or "").strip()
-                logger.log(f"  🔍 [RECOVERY] 대상 확인 중: {post_key} ({url})")
+                logger.log(f"  🔍 [RECOVERY] ({idx + 1}/{len(unconfirmed_items)}) 대상 확인 중: {post_key} ({url})")
                 try:
                     check_page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    if self.run_control:
+                        self.run_control.checkpoint("recovery_comment_layer")
+                    if self.pacing:
+                        settle_res = self.pacing.wait_page_settle()
+                        if settle_res.stopped or (self.stop_event and self.stop_event.is_set()):
+                            break
+                        act_res = self.pacing.wait_action()
+                        if act_res.stopped or (self.stop_event and self.stop_event.is_set()):
+                            break
                     open_ok, open_reason = CommentInteractionService.open_comment_layer(check_page, self.stop_event)
                     if not open_ok:
                         logger.log(f"  ⚠️ [RECOVERY] 댓글 레이어 오픈 불가({open_reason}) -> 미확정 격리 유지: {post_key}")
-                        continue
-
-                    editor_context = MobileDOMResolver.get_comment_editor_context(check_page)
-                    presence_frame = editor_context["frame"] if editor_context else check_page
-                    pres = ServerCommentDuplicateGuard.scan_page_for_my_comment(
-                        presence_frame,
-                        stop_event=self.stop_event,
-                        expected_text=expected_text
-                    )
-                    if pres.state == CommentPresenceState.PRESENT:
-                        logger.log(f"  ✅ [RECOVERY] 서버 목록에서 본인 댓글이 확인되었습니다 -> SUBMITTED로 확정: {post_key}")
-                        self.history.resolve_unconfirmed_post(post_key, CommentSubmitState.SUBMITTED)
-                        resolved_count += 1
-                    elif pres.state == CommentPresenceState.ABSENT and pres.list_complete:
-                        logger.log(f"  ℹ️ [RECOVERY] 서버 목록에 댓글이 없음이 확인되었습니다 -> 미확정 해제 및 재시도 허용: {post_key}")
-                        self.history.clear_unconfirmed_post(post_key)
-                        resolved_count += 1
                     else:
-                        logger.log(f"  ⚠️ [RECOVERY] 댓글 상태 불완전(UNKNOWN) -> 중복 방지를 위해 미확정 격리 유지: {post_key}")
+                        editor_context = MobileDOMResolver.get_comment_editor_context(check_page)
+                        presence_frame = editor_context["frame"] if editor_context else check_page
+                        pres = ServerCommentDuplicateGuard.scan_page_for_my_comment(
+                            presence_frame,
+                            stop_event=self.stop_event,
+                            expected_text=expected_text
+                        )
+                        if pres.state == CommentPresenceState.PRESENT:
+                            logger.log(f"  ✅ [RECOVERY] 서버 목록에서 본인 댓글이 확인되었습니다 -> SUBMITTED로 확정: {post_key}")
+                            self.history.resolve_unconfirmed_post(post_key, CommentSubmitState.SUBMITTED)
+                            resolved_count += 1
+                        elif pres.state == CommentPresenceState.ABSENT and pres.list_complete:
+                            logger.log(f"  ℹ️ [RECOVERY] 서버 목록에 댓글이 없음이 확인되었습니다 -> 미확정 해제 및 재시도 허용: {post_key}")
+                            self.history.clear_unconfirmed_post(post_key)
+                            resolved_count += 1
+                        else:
+                            logger.log(f"  ⚠️ [RECOVERY] 댓글 상태 불완전(UNKNOWN) -> 중복 방지를 위해 미확정 격리 유지: {post_key}")
+                except StopRequestedException:
+                    raise
                 except Exception as rec_err:
                     logger.log(f"  ⚠️ [RECOVERY] {post_key} 검증 중 예외 발생: {rec_err}", "WARNING")
+
+                if idx < len(unconfirmed_items) - 1 and self.pacing:
+                    p_res = self.pacing.wait_next_post()
+                    if p_res.stopped or (self.stop_event and self.stop_event.is_set()):
+                        break
+                    p_pause = self.pacing.maybe_pause()
+                    if p_pause and (p_pause.stopped or (self.stop_event and self.stop_event.is_set())):
+                        break
         finally:
             if allocated_page and check_page:
                 try:
@@ -400,12 +421,12 @@ class FeedController:
             f"neighbor_count_max={rec_neighbor_max if rec_neighbor_max is not None else 0}\n"
             f"neighbor_count_unknown_policy=skip\n"
             f"neighbor_count_source=detail_then_profile\n"
-            f"eligibility_stage=detail\n"
+            f"eligibility_stage=card+detail\n"
             f"eligibility_scope=whole_post\n"
             f"python_dirty={ver_summary.get('python_dirty', 'unknown')}"
         )
 
-        if comment_enabled and gemini_web_enabled and gemini_browser_mode == "extension_existing_chrome":
+        if source_type != FeedSourceType.RECOVERY and comment_enabled and gemini_web_enabled and gemini_browser_mode == "extension_existing_chrome":
             if self.gemini_extension_bridge:
                 preflight = self.gemini_extension_bridge.await_ready(timeout=6.0, stop_event=self.stop_event)
                 if not preflight.ready:
@@ -427,6 +448,7 @@ class FeedController:
         try:
             if comment_enabled:
                 self._display_awake.start()
+            self.run_control.checkpoint("before_browser_start")
             self.session.start()
 
             is_logged_in, missing_cookies = NaverAuthGuard.check_login_cookies(self.session.context)
@@ -437,7 +459,23 @@ class FeedController:
                 return
 
             unconf = self.history.get_unconfirmed_posts() if hasattr(self.history, "get_unconfirmed_posts") else None
-            if source_type != FeedSourceType.RECOMMENDATION and comment_enabled and isinstance(unconf, dict) and unconf:
+            if source_type == FeedSourceType.RECOVERY:
+                if isinstance(unconf, dict) and unconf:
+                    self.state_mgr.update(message=f"미확정 댓글 복구 모드 실행 중... ({len(unconf)}건)")
+                    resolved = self.recover_unconfirmed_submissions()
+                    logger.log(f"✅ [RECOVERY_MODE] 미확정 복구 완료: 대상 {len(unconf)}건 중 {resolved}건 처리")
+                else:
+                    logger.log("ℹ️ [RECOVERY_MODE] 복구할 미확정(SUBMISSION_UNKNOWN) 포스트가 없습니다.")
+                self.state_mgr.update(new_state=FeedState.COMPLETED, message="미확정 댓글 복구 모드 완료")
+                return
+
+            if (
+                bool(self.config.get("recover_unconfirmed_on_startup", False))
+                and source_type != FeedSourceType.RECOMMENDATION
+                and comment_enabled
+                and isinstance(unconf, dict)
+                and unconf
+            ):
                 self.state_mgr.update(message="미확정 댓글 서버 상태 복구 확인 중...")
                 self.recover_unconfirmed_submissions()
 
@@ -459,8 +497,11 @@ class FeedController:
             max_candidate_scan = (
                 max(max_items * 15, 100)
                 if (source_type == FeedSourceType.NEIGHBOR and neighbor_mutual_only)
+                else max(max_items * 30, 300) if source_type == FeedSourceType.RECOMMENDATION
                 else max(max_items * 5, 50)
             )
+            # 추천 피드는 스킵/가드 제외가 이어져도 목표 달성까지 계속 탐색한다(로딩 정체 허용 횟수 확대).
+            stall_limit = 30 if source_type == FeedSourceType.RECOMMENDATION else 6
 
             source: FeedSource
             if source_type == FeedSourceType.NEIGHBOR:
@@ -616,7 +657,7 @@ class FeedController:
                         if source.is_exhausted():
                             logger.log("[FEED] 소스 탐색 한도 또는 후보 목록 끝에 도달했습니다.")
                             break
-                        if scroll_attempts > 6:
+                        if scroll_attempts > stall_limit:
                             completion_reason = "feed_loading_stalled"
                             logger.log(f"[FEED][LOADING_STALLED] 추가 로딩 {scroll_attempts}회 후에도 미탐색 후보 없음. 이전 댓글 {len(comment_policy.previous_comment_keys)}개는 집계만 합니다; 새글 부재로 단정하지 않습니다.", "WARNING")
                             break
@@ -1018,25 +1059,28 @@ class FeedController:
                     else:
                         eligibility = getattr(result, "eligibility", None) if result else None
                         like_acted = bool(getattr(like_res, "action_taken", False))
-                        guard_excluded = bool(eligibility and not eligibility.allowed) and not like_acted
-                        topic_excluded = str(getattr(comment_res, "error", "") or "").startswith("topic_blocked:")
-                        if guard_excluded or topic_excluded:
-                            logger.log("[PACING][GUARD_EXCLUDED] 제외 글도 공감→댓글 대기 설정을 적용합니다.")
-                            guard_wait = self.pacing.wait_post_like()
-                            if guard_wait.stopped or self.stop_event.is_set():
-                                final_close_reason = "user_stop"
-                                break
-                            if guard_wait.skipped:
-                                self.skip_event.clear()
-                                continue
-                        p_res = self.pacing.wait_next_post()
+                        guard_excluded = eligibility and not eligibility.allowed
+                        error = str(getattr(comment_res, "error", "") or "")
+                        excluded = (
+                            (guard_excluded or error.startswith("topic_blocked:"))
+                            and not like_acted
+                            and getattr(comment_res, "status", None) in (CommentSubmitState.NONE, CommentSubmitState.SKIPPED)
+                        )
+                        if excluded:
+                            p_res = self.pacing.wait_excluded_post()
+                            logger.log(
+                                f"[PACING][GUARD_EXCLUDED] reason={eligibility.reason if guard_excluded else error} "
+                                f"planned={p_res.seconds:.2f}s"
+                            )
+                        else:
+                            p_res = self.pacing.wait_next_post()
                         if p_res.stopped or (self.stop_event and self.stop_event.is_set()):
                             final_close_reason = "user_stop"
                             break
                         if p_res.skipped:
                             logger.log("  ⏭️ [PACING] 사용자가 다음 글 진입 전 대기를 건너뛰었습니다.")
                             self.skip_event.clear()
-                        else:
+                        elif not excluded:
                             p_pause = self.pacing.maybe_pause()
                             if p_pause and (p_pause.stopped or (self.stop_event and self.stop_event.is_set())):
                                 final_close_reason = "user_stop"
@@ -1058,7 +1102,7 @@ class FeedController:
                 decisions = list(guard_service.decisions.values())
                 logger.log(
                     f"[RECOMMENDATION_GUARD_SUMMARY] blogsQueried={len(guard_service.reader.lookup_blogs)} "
-                    f"profileNavigations={guard_service.reader.navigation_count} "
+                    f"profileNavigations={guard_service.reader.navigation_count} cacheHits={guard_service.reader.cache_hits} "
                     f"allowed={sum(d.allowed for d in decisions)} excluded={sum(not d.allowed for d in decisions)} "
                     f"candidateScan={len(source.examined_keys)}/{max_candidate_scan}"
                 )

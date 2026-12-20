@@ -7,7 +7,7 @@ PostProcessor 단위의 이모지 및 스타일 정규화 엔드투엔드 통합
 2. P1 — style_profile.emoji_ratio 런타임 강제변경 제거 검증 (사용자 학습 프로필 오염 방지)
 3. sampled + single 😋 → 실제 FINAL_TEXT 및 에디터 주입 텍스트에 😋 존재
 4. sampling miss에도 자연스러운 단일 이모지 보존
-5. 최근 같은 이모지가 있어도 단일 이모지 보존
+5. 직전 댓글과 같은 이모지 또는 10건 중 4건 한도 초과 시 제거
 6. 😋😋🔥 등 다중/과장형 이모티콘 → 전면 제거
 7. 20℃, 1.5㎏, ©, ™ 등 일반 단위 및 특수 기호 → 100% 원형 유지
 8. kept emoji 상태로 editor readback + submit 검증까지 PASS
@@ -34,6 +34,17 @@ from services.gemini_extension_bridge import GeminiResult, GeminiResultStatus
 
 
 class TestProcessorEmojiStyleIntegration(unittest.TestCase):
+    def test_rolling_emoji_budget_stays_at_four_per_ten(self):
+        approved = []
+        emojis = ("😋", "👀", "🥹", "🤍", "☺️")
+        for i in range(30):
+            draft, _ = CommentStyleNormalizer.limit_generated_emoji(
+                f"눈에 들어오는 부분이네요 {emojis[i % len(emojis)]}", approved,
+            )
+            approved.append(draft)
+            if len(approved) >= 10:
+                self.assertEqual(sum(map(CommentStyleNormalizer.has_emoji, approved[-10:])), 4)
+
     def setUp(self):
         self.mock_page = MagicMock()
         self.mock_page.is_closed.return_value = False
@@ -170,8 +181,7 @@ class TestProcessorEmojiStyleIntegration(unittest.TestCase):
         self.assertIsNotNone(injected_text)
         self.assertIn("😋", injected_text)
 
-    def test_recent_emoji_is_preserved(self):
-        """반복 완화는 프롬프트에서 하고 생성된 단일 이모지는 보존한다."""
+    def test_nonconsecutive_emoji_is_preserved(self):
         sampled_pk = self._find_sampled_post_key(should_sample=True)
         raw_text = "솥뚜껑 삼겹살에 김치 조합 비주얼부터 맛있어 보여요 😋"
 
@@ -188,9 +198,24 @@ class TestProcessorEmojiStyleIntegration(unittest.TestCase):
     def test_soft_teary_emoji_survives_editor_and_submit(self):
         result, injected_text, _ = self._run_processor_with_answer(
             "솥뚜껑 삼겹살 비주얼 보니 배고파지네요 🥹",
-            self._find_sampled_post_key(False), ["아쉽네요 🥹"])
+            self._find_sampled_post_key(False), ["아쉽네요 😋"])
         self.assertEqual(result.comment_result.status, CommentSubmitState.SUBMITTED)
         self.assertIn("🥹", injected_text)
+
+    def test_consecutive_same_emoji_is_removed(self):
+        result, injected_text, _ = self._run_processor_with_answer(
+            "솥뚜껑 삼겹살 비주얼 보니 배고파지네요 🥹",
+            self._find_sampled_post_key(True), ["아쉽네요 🥹"])
+        self.assertEqual(result.comment_result.status, CommentSubmitState.SUBMITTED)
+        self.assertNotIn("🥹", injected_text)
+
+    def test_emoji_budget_counts_all_emoji_types(self):
+        recent = ["좋네요"] * 5 + ["맛있네요 😋", "눈에 띄네요 👀", "좋네요 🤍", "반갑네요 ☺️"]
+        result, injected_text, _ = self._run_processor_with_answer(
+            "솥뚜껑 삼겹살 비주얼 보니 배고파지네요 🥹",
+            self._find_sampled_post_key(True), recent)
+        self.assertEqual(result.comment_result.status, CommentSubmitState.SUBMITTED)
+        self.assertNotIn("🥹", injected_text)
 
     def test_implicit_experience_never_reaches_editor(self):
         result, injected_text, _ = self._run_processor_with_answer(

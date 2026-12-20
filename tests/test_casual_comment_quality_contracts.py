@@ -127,3 +127,29 @@ def test_shared_wording_on_different_blogs_is_not_forced_to_change():
         recent_comments=["피자 조합이라니 궁금하네요", "떡볶이 조합이라니 신기하네요"])
     assert "최근 반복 표현" not in prompt
     assert "최근 끝맺음" not in prompt
+
+
+def test_reviewed_edits_reach_active_prompt_without_draft_text():
+    items = [
+        dict(origin="human_reviewed", decision="edited", decision_origin="user", initial_draft="정말 너무 감탄한 원본 초안인데 아주 길게 늘였어요",
+             final_submitted=f"창가에서 보는 바다가 예쁘네요 {i}")
+        for i in range(5)
+    ]
+    items.extend(dict(decision="adopted", origin="auto_submit", final_submitted=f"자동으로 작성된 문장이에요 {i}~") for i in range(10))
+    with patch.object(UserLearningService, "load_corpus", return_value=items):
+        _, _, profile = UserLearningService.get_learning_context(category="GENERAL")
+    assert profile.total_samples == 5
+    prompt = AIPromptBuilder.build(title="바닷가", excerpt="바다가 보여요", version="3.5", style_profile=profile)
+    assert "짧은 한 문장" in prompt and "강조어와 감탄은 줄여" in prompt
+    assert "물결표는 생략해" in prompt and "원본 초안" not in prompt
+    profile.user_edit_count = 2
+    prompt = AIPromptBuilder.build_v3_5(title="바닷가", style_profile=profile)
+    assert "강조어와 감탄은 줄여" not in prompt
+
+
+def test_recent_only_example_is_never_reintroduced():
+    text = "창가 자리가 탁 트여서 시원해 보여요"
+    item = dict(origin="human_reviewed", decision="adopted", decision_origin="user", final_submitted=text, category="TRAVEL")
+    examples, _ = UserLearningService.select_dynamic_examples(
+        category="TRAVEL", raw_entries=[item], recent_comments=[text])
+    assert not examples

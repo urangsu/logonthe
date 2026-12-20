@@ -54,15 +54,16 @@ class CommentParticipantCollector:
             res_data = page.evaluate("""
                 () => {
                     let displayedCount = null;
+                    const shown = el => !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
                     const countSelectors = [".u_cbox_count", ".u_cbox_comment_count", "[class*='cbox_count']", "[class*='comment_count']", "button[data-click-area*='.re']", "button.Interact__comment_btn--Wbuoq"];
                     for (const sel of countSelectors) {
-                        const el0 = document.querySelector(sel);
-                        if (!el0) continue;
-                        const m = (el0.innerText || "").replace(/,/g, '').match(/\\d+/);
-                        if (m) { displayedCount = parseInt(m[0], 10); break; }
+                        for (const el0 of document.querySelectorAll(sel)) {
+                            if (!shown(el0)) continue;
+                            const m = (el0.innerText || "").replace(/,/g, '').match(/\\d+/);
+                            if (m) displayedCount = Math.max(displayedCount ?? 0, parseInt(m[0], 10));
+                        }
                     }
-                    const moreEl = document.querySelector("a.u_cbox_btn_more, button.u_cbox_btn_more");
-                    const moreVisible = !!(moreEl && moreEl.offsetParent !== null);
+                    const moreVisible = Array.from(document.querySelectorAll("a.u_cbox_btn_more, button.u_cbox_btn_more")).some(shown);
 
                     const items = Array.from(document.querySelectorAll("li.u_cbox_comment, li[class*='cbox_comment']"));
                     const userMap = {};
@@ -126,11 +127,13 @@ class CommentParticipantCollector:
             state: Literal["complete", "partial", "failed"] = "complete"
             reasons = []
             if displayed_cnt is None:
-                # 표시 댓글 수를 읽지 못해도 더보기 버튼이 더 없으면 로드된 목록이 전체임
-                if res_data.get("moreVisible") or not total_loaded:
-                    reasons.append("displayed_count_unavailable")
+                reasons.append("displayed_count_unavailable")
             elif total_loaded < displayed_cnt:
                 reasons.append("entries_not_fully_loaded")
+            elif total_loaded > displayed_cnt:
+                reasons.append("displayed_count_conflict")
+            if res_data.get("moreVisible"):
+                reasons.append("more_comments_remaining")
             if res_data.get("unresolvedEntries", 0):
                 reasons.append("author_identity_unresolved")
             if stop_event and stop_event.is_set():

@@ -140,8 +140,9 @@ class TestV35ReactionPipelineAndQuality(unittest.TestCase):
             version=PROMPT_VERSION_V3_5,
         )
 
-        self.assertIn("네이버 블로그 글에 남길 자연스러운 짧은 댓글 하나를 작성해", prompt)
-        self.assertIn("이번 글의 반응 방향:", prompt)
+        self.assertIn("네이버 블로그 댓글 하나", prompt)
+        self.assertIn("음식 글:", prompt)
+        self.assertIn("본문 한 대목을 읽고 든 느낌 한 가지만", prompt)
         self.assertIn("근거:", prompt)
         self.assertIn("블루치즈", prompt)
         # 타 카테고리 규칙 불포함

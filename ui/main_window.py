@@ -2,6 +2,8 @@ import os
 import sys
 import re
 import threading
+import queue
+from datetime import datetime, timedelta
 import webbrowser
 import tkinter as tk
 from tkinter import messagebox
@@ -15,6 +17,10 @@ from app.run_control import RunControl, RunControlState
 from app.policy import enter_sweep_mode, exit_sweep_mode, ensure_comment_mode_consistency
 from naver.auth_guard import NaverAuthGuard
 from services.config import ConfigService
+from services.run_schedule import RunSchedule, KST
+from services.display_awake import DisplayAwakeGuard
+from services.screen_session import screen_block_reason
+from app.run_control import StopRequestedException
 from services.history import HistoryStore
 from services.draft import DraftService
 from services.contextual_draft import ContextualDraftEngine
@@ -96,12 +102,19 @@ class MainWindow(ctk.CTk):
             logger.log(f"[GEMINI/EXTENSION] 로컬 브리지 시작 실패: {exc}", "ERROR")
         self.history_store = HistoryStore()
         self.state_mgr = StateManager()
+        self._ui_notifications = queue.SimpleQueue()
+        self._ui_notifications_closed = False
+        self._ui_notifications_timer = None
         self.command_bridge = ClipboardCommandBridge()
         self._prepare_feed_run_control()
         ensure_comment_mode_consistency(self.config_service)
         self.worker_thread: Optional[threading.Thread] = None
         self.audit_thread: Optional[threading.Thread] = None
         self.audit_stop_event = threading.Event()
+        self.run_schedule = RunSchedule(self.config_service)
+        self._schedule_awake = DisplayAwakeGuard()
+        self._schedule_closing = False
+        self._schedule_after_id = None
         self.reply_session: Optional[BrowserSession] = None
         self.reply_page: Optional[Any] = None
 
@@ -114,10 +127,30 @@ class MainWindow(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # State 및 Logger 리스너 등록
-        self.state_mgr.register_listener(lambda s: self.after(0, self._update_ui_state, s))
-        logger.register_gui_callback(lambda msg: self.after(0, self._append_log, msg))
+        self.state_mgr.register_listener(lambda s: self._post_ui(self._update_ui_state, s))
+        logger.register_gui_callback(lambda msg: self._post_ui(self._append_log, msg))
+        self._drain_ui_notifications()
 
         logger.log("네이버 피드 어시스턴트(Feed Assistant) 준비 완료.")
+        self._schedule_after_id = self.after(1000, self._schedule_tick)
+
+    def _post_ui(self, callback, *args):
+        if not self._ui_notifications_closed:
+            self._ui_notifications.put((callback, args))
+
+    def _drain_ui_notifications(self):
+        if self._ui_notifications_closed:
+            return
+        for _ in range(100):
+            try:
+                callback, args = self._ui_notifications.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback(*args)
+            except Exception as exc:
+                logger.log(f"[UI][NOTIFICATION_ERROR] {type(exc).__name__}", "WARNING")
+        self._ui_notifications_timer = self.after(50, self._drain_ui_notifications)
 
     def _build_ui(self):
         # 1. Header Frame (Compact)
@@ -154,6 +187,7 @@ class MainWindow(ctk.CTk):
         tab_feed = self.tabview.add("⚡ 피드 작업")
         tab_settings = self.tabview.add("⚙️ 세부 옵션")
         tab_replies = self.tabview.add("💬 내 글 답글 도우미")
+        self._build_schedule_ui(self.tabview.add("예약 실행"))
 
         # ==================== [탭 1: 피드 작업] ====================
         # Source Selection
@@ -185,6 +219,11 @@ class MainWindow(ctk.CTk):
             src_frame, text="URL 직접 입력", font=ctk.CTkFont(size=11),
             variable=self.source_var, value=FeedSourceType.DIRECT.value, command=self._on_source_change
         ).grid(row=0, column=4, padx=4, pady=1)
+
+        ctk.CTkRadioButton(
+            src_frame, text="미확정 복구", font=ctk.CTkFont(size=11),
+            variable=self.source_var, value=FeedSourceType.RECOVERY.value, command=self._on_source_change
+        ).grid(row=0, column=5, padx=4, pady=1)
 
         # 🎯 관심주제 탐색 프레임
         self.discovery_frame = ctk.CTkFrame(tab_feed, fg_color="#1E293B", corner_radius=6)
@@ -347,6 +386,10 @@ class MainWindow(ctk.CTk):
             ai_head, text="확장 연결 테스트", height=20, font=ctk.CTkFont(size=10),
             fg_color="#334155", hover_color="#475569", command=self._test_chrome_connection
         ).pack(side="left", padx=6)
+
+        self.gemini_live_label = ctk.CTkLabel(ai_head, text="", font=ctk.CTkFont(size=11))
+        self.gemini_live_label.pack(side="left", padx=5)
+        self._refresh_gemini_status()
 
         # Live Context Box (Compact)
         ai_preview_box = ctk.CTkFrame(ai_card, fg_color="#0F172A")
@@ -558,6 +601,9 @@ class MainWindow(ctk.CTk):
         add_range(p_detail, "본문→공감:", "pre_like_min_entry", "pre_like_max_entry", "pre_like_delay_min", "pre_like_delay_max", 5.0, 10.0)
         add_range(p_detail, "공감→댓글:", "post_like_min_entry", "post_like_max_entry", "post_like_delay_min", "post_like_delay_max", 2.0, 5.0)
         add_range(p_detail, "자동 등록 대기:", "auto_comment_delay_min_entry", "auto_comment_delay_max_entry", "auto_comment_delay_min", "auto_comment_delay_max", 3.0, 6.0)
+
+        add_range(p_detail, "제외 글→다음", "excluded_min_entry", "excluded_max_entry",
+                  "excluded_post_delay_min", "excluded_post_delay_max", 0.3, 0.8)
 
         # 4. 개인화 학습 코퍼스 및 문체 기준
         learning_frame = ctk.CTkFrame(tab_settings, border_width=1, border_color="#334155")
@@ -825,19 +871,55 @@ class MainWindow(ctk.CTk):
                 messagebox.showwarning("Gemini 로컬 브리지 포트 충돌", msg)
             return False
 
+    def _refresh_gemini_status(self):
+        """Read the local heartbeat only. Never open a tab or restart the bridge."""
+        if self._ui_notifications_closed:
+            return
+        if not self.gemini_web_enabled_var.get():
+            label = "연동 꺼짐"
+        else:
+            diag = self.gemini_extension_bridge.preflight()
+            label = {
+                "ready": "연결됨",
+                "heartbeat_never_received": "확장 응답 대기 · 연결 테스트 확인",
+                "heartbeat_stale": "응답 끊김 · Gemini 탭 확인",
+                "bridge_port_in_use": "포트 충돌 · 중복 실행 확인",
+                "bridge_server_unavailable": "로컬 연결 불가",
+                "extension_version_mismatch": "버전 불일치 · 확장 새로고침",
+                "extension_identity_mismatch": "빌드 불일치 · 확장과 탭 새로고침",
+                "auth_required": "Gemini 로그인 필요",
+                "captcha": "Gemini 본인 확인 필요",
+                "dom_unsupported": "Gemini 입력창 확인 필요",
+                "busy_active_command": "답변 생성 중",
+                "busy": "처리 중",
+                "settling": "다음 요청 준비 중",
+                "busy_orphaned": "이전 요청 잔류 · Gemini 탭 확인",
+                "busy_stale_deadline": "생성 시간 초과",
+            }.get(diag.status, diag.status)
+            if diag.ready:
+                label = "답변 대기 중" if diag.active_request_id else "연결됨"
+                label += f" · {diag.extension_version} · {diag.heartbeat_age_ms / 1000:.1f}초 전 응답"
+        if self.gemini_live_label.cget("text") != label:
+            self.gemini_live_label.configure(text=label)
+        self._gemini_status_timer = self.after(1000, self._refresh_gemini_status)
+
     def _test_chrome_connection(self):
         if not self._ensure_local_bridge_server(show_dialog=True):
             return
         diag = self.gemini_extension_bridge.preflight()
+        identity = (
+            f"앱이 요구하는 빌드  {self.runtime_versions['extension_build']}\n"
+            f"Chrome 응답  {diag.extension_version or '미확인'} / {diag.content_build or '미확인'}"
+        )
         if diag.ready:
-            msg = f"일반 Chrome Gemini 확장 연결 성공\n\n제목: {diag.title}\nURL: {diag.url}"
+            msg = f"일반 Chrome Gemini 확장 연결 성공\n\n{identity}\n마지막 응답 {diag.heartbeat_age_ms}ms 전"
             messagebox.showinfo("Gemini 연결 성공", msg)
-            logger.log(f"[GEMINI/EXTENSION] 연결 성공: {diag.title} ({diag.url})")
+            logger.log(f"[GEMINI/EXTENSION] 연결 성공 build={diag.content_build} ageMs={diag.heartbeat_age_ms}")
         else:
             detail = f"\n\n상세: {diag.message}" if diag.message else ""
             msg = (
                 f"Gemini 확장 연결 실패: {diag.status}{detail}\n\n"
-                "Chrome 확장 13.2.6이 로드되어 있고 로그인된 Gemini 탭이 열려 있는지 확인한 뒤 다시 시도하세요."
+                f"{identity}\n로그인된 Gemini 탭과 확장 연결을 확인하세요."
             )
             messagebox.showwarning("Gemini 연결 실패", msg)
             logger.log(f"[GEMINI/EXTENSION] 연결 실패: {diag.message}", "WARNING")
@@ -1233,19 +1315,21 @@ class MainWindow(ctk.CTk):
                     summary_paths = res.get("summary_csv_paths", [summary_csv])
                     audit_st = rep.get("audit_state", "complete").upper()
                     xlsx_paths = res.get("summary_xlsx_paths", [])
-                    open_paths = xlsx_paths or summary_paths
+                    workbook_path = res.get("workbook_path")
+                    open_paths = [workbook_path] if workbook_path else xlsx_paths or summary_paths
                     msg = (
                         f"[이웃·신청자 공감/댓글 조회 완료 (상태: {audit_st})]\n\n"
                         f"• 기존 이웃: {rep.get('existing_buddies_count', 0)}명\n"
                         f"• 서로이웃 신청자: {rep.get('total_applicants_count', 0)}명\n"
                         f"• 기존 이웃 명단 수집: {rep.get('existing_collection_state', '확인 불가')}\n"
                         f"• 신청자 명단 수집: {rep.get('request_collection_state', '확인 불가')}\n"
+                        f"• 신청자 댓글 수집: {rep.get('applicant_comment_state', '확인 불가')}\n"
                         f"• 조회 범위: 최근 내 글 {rep['recent_post_count']}개\n\n"
                         "그룹 기준 색상: 파랑 = 일반 그룹에서 공감 5회 이상 또는 댓글 3개 이상, "
                         "빨강 = 좋아요 그룹에서 공감 5회 이하 (사기꾼 그룹 제외, 수집이 완전할 때만 빨강).\n"
                         "일부 수집된 수는 확인된 최소 수입니다.\n\n"
                         + "\n".join(open_paths)
-                        + "\n\n파일을 바로 여시겠습니까?"
+                        + "\n\n통합 엑셀의 '기존 이웃' / '서로이웃 신청자' 시트를 여시겠습니까?"
                     )
 
                     def show_dialog():
@@ -1285,8 +1369,129 @@ class MainWindow(ctk.CTk):
             pause_event=self.pause_event,
             skip_event=self.skip_event,
             state_manager=self.state_mgr,
+            execution_guard=screen_block_reason,
         )
-        self.run_control.on_state_change = lambda st, reason: self.after(0, self._sync_run_control_ui, st, reason)
+        self.run_control.on_state_change = lambda st, reason: self._post_ui(self._sync_run_control_ui, st, reason)
+
+    def _build_schedule_ui(self, tab):
+        saved = self.run_schedule.current
+        default_due = datetime.now(KST) + timedelta(hours=1)
+        try:
+            due = datetime.fromisoformat(saved.get("due_at", "")).astimezone(KST)
+        except (ValueError, TypeError):
+            due = default_due
+        inputs = ctk.CTkFrame(tab, fg_color="transparent")
+        inputs.pack(fill="x", padx=8, pady=(12, 4))
+        self.schedule_date_entry = ctk.CTkEntry(inputs, width=130)
+        self.schedule_time_entry = ctk.CTkEntry(inputs, width=90)
+        self.schedule_count_entry = ctk.CTkEntry(inputs, width=75)
+        for col, (label, entry, value) in enumerate((
+            ("날짜", self.schedule_date_entry, due.strftime("%Y-%m-%d")),
+            ("시간 (한국)", self.schedule_time_entry, due.strftime("%H:%M")),
+            ("목표 개수", self.schedule_count_entry, str(saved.get("target_count", self.config_service.get("max_feed_items", 20))))
+        )):
+            ctk.CTkLabel(inputs, text=label).grid(row=0, column=col, sticky="w", padx=6)
+            entry.grid(row=1, column=col, sticky="w", padx=6, pady=4)
+            entry.insert(0, value)
+            add_mac_clipboard_support(entry, self)
+        actions = ctk.CTkFrame(tab, fg_color="transparent")
+        actions.pack(fill="x", padx=14, pady=4)
+        ctk.CTkButton(actions, text="예약 등록 / 변경", width=145, command=self._register_schedule).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(actions, text="예약 취소", width=100, command=self._cancel_schedule).pack(side="left")
+        self.schedule_status_label = ctk.CTkLabel(tab, text="", anchor="w", justify="left", wraplength=740)
+        self.schedule_status_label.pack(fill="x", padx=14, pady=8)
+        ctk.CTkLabel(tab, text="1회 실행 · 앱 실행 필요 · 등록 시 피드 설정 저장 · 5분 초과 지연 시 만료", text_color="#94A3B8").pack(anchor="w", padx=14)
+        self._render_schedule_status()
+
+    def _schedule_is_busy(self):
+        return bool(
+            (self.worker_thread and self.worker_thread.is_alive())
+            or (self.audit_thread and self.audit_thread.is_alive())
+            or (hasattr(self, "btn_batch_generate_replies") and str(self.btn_batch_generate_replies.cget("text")) == "생성 중...")
+            or getattr(self, "reply_session", None)
+        )
+
+    def _register_schedule(self):
+        if self._schedule_is_busy():
+            messagebox.showwarning("작업 중", "현재 작업이 끝난 뒤 예약을 등록해 주세요.")
+            return
+        try:
+            settings = self._save_feed_settings()
+            if settings is None:
+                return
+            self.run_schedule.register(
+                self.schedule_date_entry.get(), self.schedule_time_entry.get(),
+                self.schedule_count_entry.get(), settings,
+            )
+            logger.log(f"[SCHEDULE][ARMED] due={self.run_schedule.current['due_at']} target={self.run_schedule.current['target_count']}")
+            self._sync_schedule_awake()
+        except (ValueError, OSError) as exc:
+            messagebox.showwarning("예약 등록 실패", str(exc))
+        self._render_schedule_status()
+
+    def _cancel_schedule(self):
+        try:
+            self.run_schedule.cancel()
+            logger.log("[SCHEDULE][CANCELLED] 예약 취소")
+            self._sync_schedule_awake()
+        except OSError as exc:
+            messagebox.showerror("예약 취소 실패", str(exc))
+        self._render_schedule_status()
+
+    def _render_schedule_status(self):
+        reservation = self.run_schedule.current
+        state = reservation.get("state")
+        names = {
+            "armed": "예약 대기", "dispatching": "시작 준비", "started": "예약 실행 시작됨",
+            "cancelled": "예약 취소됨", "blocked": "다른 작업 실행 중으로 미실행",
+            "expired": "5분 초과 지연으로 만료", "failed": "시작 실패 · 다시 예약 필요",
+            "invalid": "예약 정보 오류", "interrupted": "이전 시작 중 앱 종료 · 다시 예약 필요",
+        }
+        text = names.get(state, "등록된 예약 없음")
+        if reservation.get("due_at"):
+            text += f"\n{reservation['due_at']} · 목표 {reservation.get('target_count', '?')}개"
+        self.schedule_status_label.configure(text=text)
+
+    def _sync_schedule_awake(self):
+        active_worker = self.worker_thread and self.worker_thread.is_alive()
+        if self.run_schedule.current.get("state") == "armed" or active_worker:
+            self._schedule_awake.start()
+        else:
+            self._schedule_awake.stop()
+
+    def _schedule_tick(self):
+        if self._schedule_closing:
+            return
+        try:
+            before = self.run_schedule.current.get("state")
+            reservation = self.run_schedule.claim(busy=self._schedule_is_busy())
+            if reservation:
+                settings = reservation["settings"]
+                requires_gemini = settings.get("gemini_web_enabled") and (settings.get("comment_enabled") or settings.get("auto_comment_submit_enabled"))
+                if requires_gemini and not self._ensure_local_bridge_server(show_dialog=False):
+                    self.run_schedule.finish("failed")
+                else:
+                    self.config_service.update_many(settings)
+                    started = self._launch_feed_task()
+                    self.run_schedule.finish("started" if started else "failed")
+            if before != self.run_schedule.current.get("state"):
+                logger.log(f"[SCHEDULE][STATE] state={self.run_schedule.current.get('state')}")
+            self._render_schedule_status()
+        except Exception as exc:
+            logger.log(f"[SCHEDULE][ERROR] {exc}", "ERROR")
+            # Never replay a claimed dispatch after an uncertain start.
+            if self.run_schedule.current.get("state") == "dispatching":
+                self.run_schedule.current = {**self.run_schedule.current, "state": "failed"}
+                try:
+                    self.run_schedule.finish("failed")
+                except OSError:
+                    pass
+            self._render_schedule_status()
+        finally:
+            if not self._schedule_closing:
+                if hasattr(self, "_schedule_awake"):
+                    self._sync_schedule_awake()
+                self._schedule_after_id = self.after(1000, self._schedule_tick)
 
     def _start_task(self):
         if getattr(self, "audit_thread", None) and self.audit_thread.is_alive():
@@ -1303,12 +1508,21 @@ class MainWindow(ctk.CTk):
         if gemini_required and not self._ensure_local_bridge_server(show_dialog=True):
             return
 
+        if self._save_feed_settings() is not None:
+            self._launch_feed_task()
+
+    def _save_feed_settings(self):
+
         # 1. 숫자 입력 검증
         try:
             max_items = int(self.max_items_entry.get().strip())
             comment_blog_limit = int(self.comment_blog_limit_entry.get().strip())
             act_min = float(self.action_min_entry.get().strip())
             act_max = float(self.action_max_entry.get().strip())
+            excluded_min = float(self.excluded_min_entry.get().strip())
+            excluded_max = float(self.excluded_max_entry.get().strip())
+            if not 0 <= excluded_min <= excluded_max <= 300:
+                raise ValueError("제외 글 대기는 0~300초 범위에서 최소값부터 입력하세요.")
             nxt_min = float(self.next_min_entry.get().strip())
             nxt_max = float(self.next_max_entry.get().strip())
             p_chance = float(self.pause_chance_entry.get().strip()) / 100.0
@@ -1397,6 +1611,8 @@ class MainWindow(ctk.CTk):
             "pacing_enabled": self.pacing_enabled_var.get(),
             "action_delay_min": act_min,
             "action_delay_max": act_max,
+            "excluded_post_delay_min": excluded_min,
+            "excluded_post_delay_max": excluded_max,
             "next_post_delay_min": nxt_min,
             "next_post_delay_max": nxt_max,
             "random_pause_enabled": self.random_pause_var.get(),
@@ -1426,7 +1642,9 @@ class MainWindow(ctk.CTk):
         }
         self.config_service.update_many(cfg_data)
         logger.log(f"[CONFIG] 공감수 제외 기준: {like_thresh}개 | 추천피드 이웃수 상한: {rec_neighbor_max}명 (source=data/config.json)")
+        return cfg_data
 
+    def _launch_feed_task(self):
         # P0-10: 답글 생성 중 피드 시작 방지
         if hasattr(self, "btn_batch_generate_replies") and str(self.btn_batch_generate_replies.cget("text")) == "생성 중...":
             messagebox.showwarning("작업 진행 중", "내 글 답글 생성이 진행 중입니다. 답글 생성이 완료된 후 피드 작업을 시작해 주세요.")
@@ -1456,12 +1674,18 @@ class MainWindow(ctk.CTk):
 
         def worker():
             try:
+                self.run_control.checkpoint("before_feed_start")
+                DisplayAwakeGuard.wake_display()
+                self.run_control.checkpoint("after_display_wake")
                 controller.run()
+            except StopRequestedException:
+                logger.log("[SESSION_GUARD] 잠금 대기 중 작업 중지됨")
             finally:
                 self.after(0, self._on_task_finished)
 
         self.worker_thread = threading.Thread(target=worker, daemon=True)
         self.worker_thread.start()
+        return True
 
     def _sync_run_control_ui(self, state: RunControlState, reason: str = ""):
         if not hasattr(self, "btn_pause") or not self.worker_thread or not self.worker_thread.is_alive():
@@ -1974,6 +2198,15 @@ class MainWindow(ctk.CTk):
             )
 
     def _on_close(self):
+        self._ui_notifications_closed = True
+        if getattr(self, "_gemini_status_timer", None):
+            self.after_cancel(self._gemini_status_timer)
+        if self._ui_notifications_timer:
+            self.after_cancel(self._ui_notifications_timer)
+        self._schedule_closing = True
+        if getattr(self, "_schedule_after_id", None):
+            self.after_cancel(self._schedule_after_id)
+        self._schedule_awake.stop()
         self.stop_event.set()
         self.audit_stop_event.set()
         if getattr(self, "reply_session", None):

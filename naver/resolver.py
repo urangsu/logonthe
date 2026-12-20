@@ -125,6 +125,36 @@ class MobileDOMResolver:
         return card.locator("a[data-click-area*='card'], a[class*='link__'], a[href*='m.blog.naver.com/']").first
 
     @staticmethod
+    def card_metrics(card: Locator, href: str) -> dict:
+        """Only exact, visible counters on a single-post recommendation card."""
+        try:
+            values = card.evaluate(r"""(card, href) => {
+                const links = [...card.querySelectorAll("a[href]")];
+                if (!links.some(a => a.getAttribute("href") === href)) return {};
+                const postLinks = links.filter(a => /\/[^/]+\/\d+\/?$/.test(a.pathname) || /[?&]logNo=/.test(a.search));
+                if (postLinks.some(a => a.getAttribute("href") !== href)) return {};
+                const read = (selector, pattern) => {
+                    const counts = new Set();
+                    for (const node of card.querySelectorAll(selector)) {
+                        if (!node.getClientRects().length || getComputedStyle(node).visibility !== 'visible') continue;
+                        const text = (node.innerText || '').trim();
+                        if (selector.includes('buddy__') && !text.includes('이웃')) return null;
+                        const match = text.match(pattern);
+                        if (!match) return null;
+                        counts.add(Number(match[1].replaceAll(',', '')));
+                    }
+                    return counts.size === 1 ? [...counts][0] : null;
+                };
+                return {
+                    likes: read(".u_likeit_list_module ._count, .u_likeit_button ._count, [class^='like_count']", /^(?:공감\s*)?(\d+|\d{1,3}(?:,\d{3})+)(?:개)?$/),
+                    neighbors: read("span[class*='buddy__'], [class*='ProfileBlock__text']", /^(?:이웃\s*)?(\d+|\d{1,3}(?:,\d{3})+)\s*명(?:의\s*이웃)?$/)
+                };
+            }""", href, timeout=500)
+            return values if isinstance(values, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
     def get_card_author(card: Locator) -> Optional[str]:
         if not card:
             return None

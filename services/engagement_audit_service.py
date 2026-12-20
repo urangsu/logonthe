@@ -190,10 +190,12 @@ class EngagementAuditService:
             }
 
         post_scans = []
+        comment_scans_complete = True
         # [Step 3] 최근 N개 포스트별 반응자 수집 및 Master Join
         for idx, p in enumerate(posts, 1):
             if stop_event and stop_event.is_set():
                 all_post_scans_complete = False
+                comment_scans_complete = False
                 break
 
             log_no = p["log_no"]
@@ -211,6 +213,7 @@ class EngagementAuditService:
                 )
             if stop_event and stop_event.is_set():
                 all_post_scans_complete = False
+                comment_scans_complete = False
                 break
 
             # 3-2. 댓글 작성자
@@ -222,6 +225,10 @@ class EngagementAuditService:
             )
             if stop_event and stop_event.is_set():
                 all_post_scans_complete = False
+                comment_scans_complete = False
+
+            if commenter_state != "complete":
+                comment_scans_complete = False
 
             if liker_state != "complete" or commenter_state != "complete":
                 all_post_scans_complete = False
@@ -262,6 +269,11 @@ class EngagementAuditService:
         # [Step 4] Master Table Flag 계산 및 무반응자 추출
         if stop_event and stop_event.is_set():
             all_post_scans_complete = False
+            comment_scans_complete = False
+        comment_scans_complete = comment_scans_complete and len(post_scans) == len(posts)
+        applicant_comments_complete = comment_scans_complete and (
+            request_result.state == "complete" if combined else buddy_result.state == "complete"
+        )
         master_rows: List[Dict[str, Any]] = []
         unresponsive_rows: List[Dict[str, Any]] = []
 
@@ -328,6 +340,7 @@ class EngagementAuditService:
             "target_scope": target_scope,
             "comments_only": comments_only,
             "request_collection_state": request_result.state if request_result else None,
+            "applicant_comment_state": "complete" if applicant_comments_complete else "partial",
             "existing_collection_state": existing_state,
             "existing_buddies_count": len(existing_members) if combined else 0,
             "total_applicants_count": len(request_result.buddies) if combined else total_buddies if applicants else 0,
@@ -355,18 +368,26 @@ class EngagementAuditService:
         # [Step 6] 이웃별 누적 집계 CSV 하나만 원자적으로 저장
         if combined:
             summary_paths = []
+            sheet_reports = []
             for scope, members in (("buddies", existing_members), ("applicants", request_result.buddies)):
                 rows = [dict(row) for row in master_rows if row["blog_id"] in members]
                 if scope == "applicants":
                     for row in rows:
                         row["requested_date"] = members[row["blog_id"]].requested_date or ""
                         row["highlight"], row["highlight_label"] = "", ""
+                        row["scan_complete"] = applicant_comments_complete
+                    rows.sort(key=lambda row: row["comment_entry_count"], reverse=True)
                 subset = {**report, "target_scope": scope, "master_buddies": rows}
-                summary_paths.append(EngagementAuditStore.save_summary(subset, output_dir=output_dir))
+                sheet_reports.append(subset)
+                summary_paths.append(EngagementAuditStore.save_summary(subset, output_dir=output_dir, include_xlsx=False))
             summary_csv = summary_paths[0]
+            workbook_path = EngagementAuditStore.save_workbook(sheet_reports, output_dir=output_dir)
         else:
             summary_csv = EngagementAuditStore.save_summary(report, output_dir=output_dir)
             summary_paths = [summary_csv]
+            workbook_path = EngagementAuditStore.xlsx_path_for(summary_csv)
+            if not os.path.exists(workbook_path):
+                workbook_path = None
 
         logger.log(f"==================================================")
         logger.log(f"[AUDIT] {target_label} {total_buddies}명 반응 조회 완료 (상태: {audit_state.upper()})")
@@ -381,7 +402,7 @@ class EngagementAuditService:
         red_count = sum(1 for r in master_rows if r.get("highlight") == "red")
         if not applicants:
             logger.log(f"   그룹 판정: 파랑(우수 반응) {blue_count}명 / 빨강(좋아요 그룹 공감 부족) {red_count}명")
-        summary_xlsx_paths = [p for p in (EngagementAuditStore.xlsx_path_for(c) for c in summary_paths) if os.path.exists(p)]
+        summary_xlsx_paths = [workbook_path] if workbook_path else []
         logger.log(f"   이웃별 누적 반응 CSV: {summary_csv}")
         if summary_xlsx_paths:
             logger.log(f"   색상 표시 엑셀: {', '.join(summary_xlsx_paths)}")
@@ -393,4 +414,5 @@ class EngagementAuditService:
             "summary_csv_path": summary_csv,
             "summary_csv_paths": summary_paths,
             "summary_xlsx_paths": summary_xlsx_paths,
+            "workbook_path": workbook_path,
         }

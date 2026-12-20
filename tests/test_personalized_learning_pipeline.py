@@ -33,6 +33,7 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
                 "anchor": "파스타",
                 "source": "gemini",
                 "decision": "edited",
+                "origin": "human_reviewed",
                 "decision_origin": "user",
                 "initial_draft": "진짜 파스타 너무 맛있어 보이네요 완전 최고예요",
                 "final_submitted": "파스타 면이 알덴테라 식감이 남다르겠네요~",
@@ -57,6 +58,7 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
                 "anchor": "리조또",
                 "source": "gemini",
                 "decision": "adopted",
+                "origin": "human_reviewed",
                 "decision_origin": "user",
                 "initial_draft": "트러플 향 가득한 리조또라니 풍미가 좋겠어요",
                 "final_submitted": "트러플 향 가득한 리조또라니 풍미가 좋겠어요",
@@ -68,6 +70,7 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
                 "category": "FOOD",
                 "source": "gemini",
                 "decision": "skipped",
+                "origin": "human_reviewed",
                 "decision_origin": "user",
                 "initial_draft": "건너뛴 댓글",
                 "final_submitted": "",
@@ -105,6 +108,8 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
             {"decision": "adopted", "final_submitted": "치즈 돈까스 치즈가 진짜 듬뿍 들어가서 맛있어 보이네요!", "is_user_edited": False, "decision_origin": "user"},
         ]
 
+        for row in dirty_corpus:
+            row.update(origin="human_reviewed", decision_origin="user")
         cleaned = UserLearningService.get_cleaned_corpus(dirty_corpus)
         self.assertEqual(len(cleaned), 2)
         self.assertEqual(cleaned[0]["final_submitted"], "웨이팅 30분 만에 입장하셨다니 인기 많은 곳인가 봐요~")
@@ -141,6 +146,8 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
             {
                 "category": "CAFE",
                 "anchor": "소금빵",
+                "origin": "human_reviewed",
+                "decision_origin": "user",
                 "decision": "edited",
                 "final_submitted": "갓 구운 소금빵 버터 동굴이 제대로네요~",
                 "is_user_edited": True,
@@ -148,6 +155,8 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
             {
                 "category": "FOOD",
                 "anchor": "냉면",
+                "origin": "human_reviewed",
+                "decision_origin": "user",
                 "decision": "edited",
                 "final_submitted": "살얼음 동동 띄운 냉면 육수가 시원해 보이네요",
                 "is_user_edited": True,
@@ -156,6 +165,7 @@ class TestPersonalizedLearningPipeline(unittest.TestCase):
                 "category": "FOOD",
                 "anchor": "돈까스",
                 "decision": "adopted",
+                "origin": "human_reviewed",
                 "decision_origin": "user",
                 "final_submitted": "바삭한 등심 돈까스 소스가 독특해 보여요~",
                 "is_user_edited": False,

@@ -6,6 +6,17 @@ from services.comments.community_rhythm import (
 )
 
 
+def test_customer_count_does_not_ground_a_taste_guarantee():
+    excerpt = "동네 주민분들이 많았어요. 칼국수 전에 보리밥부터 비벼 먹었어요."
+    rejected = CommentDraftInspector.inspect(
+        "동네 주민분들 많은 곳이면 국물 시원함은 보장이겠어요", excerpt=excerpt,
+    )
+    assert rejected.code == "unsupported_taste"
+    assert CommentDraftInspector.inspect(
+        "칼국수 전에 보리밥부터 비벼 먹는 순서가 눈에 들어오네요", excerpt=excerpt,
+    ).passed
+
+
 class TestCommentQualityRegression(unittest.TestCase):
     """문체 검사와 사실 검사 분리 및 정밀 결합 검사 단위 테스트"""
 

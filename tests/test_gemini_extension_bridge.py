@@ -28,6 +28,10 @@ class GeminiExtensionBridgeTests(unittest.TestCase):
                     "type": "FOREGROUND_FAILED", "rid": "focus-test", "tabId": 7,
                     "error": "gemini_foreground_unavailable", "stage": "activate_tab",
                     "detail": "Tabs cannot be edited right now",
+                    "tabActive": True, "windowFocused": False,
+                    "documentFocused": False, "visibilityState": "hidden", "activationAttempts": 2,
+                    "focusPhase": "before_submit", "pendingApi": "windows.update:focus",
+                    "focusTrace": "12ms:window:none | 50ms:activation:1:ack",
                 }), {"Content-Type": "application/json"})
                 response = conn.getresponse()
                 response.read()
@@ -37,6 +41,11 @@ class GeminiExtensionBridgeTests(unittest.TestCase):
                 diagnostic = next(message for message in messages if "FOREGROUND_FAILED" in message)
                 self.assertIn('"stage": "activate_tab"', diagnostic)
                 self.assertIn("Tabs cannot be edited", diagnostic)
+                self.assertIn('"windowFocused": false', diagnostic)
+                self.assertIn('"activationAttempts": 2', diagnostic)
+                self.assertIn('"focusPhase": "before_submit"', diagnostic)
+                self.assertIn('"pendingApi": "windows.update:focus"', diagnostic)
+                self.assertIn("12ms:window:none", diagnostic)
         finally:
             server.stop()
 
@@ -48,6 +57,22 @@ class GeminiExtensionBridgeTests(unittest.TestCase):
         for invalid in (True, 0, -1, "123", 2**53):
             with self.assertRaises(ValueError):
                 replace(command, target_tab_id=invalid).to_json()
+
+    def test_live_status_tracks_heartbeat_without_starting_work(self):
+        from unittest.mock import MagicMock
+        from ui.main_window import MainWindow
+        from services.gemini_extension_bridge import GeminiPreflight
+        window = MagicMock()
+        window._ui_notifications_closed = False
+        for state, text in (("ready", "연결됨"), ("auth_required", "로그인"), ("heartbeat_stale", "끊김")):
+            window.gemini_extension_bridge.preflight.return_value = GeminiPreflight(state == "ready", state)
+            MainWindow._refresh_gemini_status(window)
+            self.assertIn(text, window.gemini_live_label.configure.call_args.kwargs["text"])
+        window.gemini_web_enabled_var.get.return_value = False
+        MainWindow._refresh_gemini_status(window)
+        self.assertEqual(window.gemini_extension_bridge.preflight.call_count, 3)
+        window.gemini_extension_bridge.publish.assert_not_called()
+        window.gemini_bridge_server.start.assert_not_called()
 
     def test_preflight_never_starts_server_while_reading_status(self):
         bridge = GeminiExtensionBridge()

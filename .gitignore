@@ -46,3 +46,10 @@ Thumbs.db
 # Logs & Temporary
 *.log
 scratch/
+
+# Personal audit exports and raw comment collections
+data/*.csv
+data/*.xlsx
+data/collected_comments_*.json
+data/.learning-*
+*.private.zip

@@ -710,6 +710,18 @@ class PostProcessor:
                 return result
             effective_comment = False
 
+        if post.source == FeedSourceType.RECOMMENDATION:
+            excluded = self.post_eligibility_service.precheck(post)
+            if excluded:
+                result.eligibility = excluded
+                result.like_result.eligibility_reason = excluded.reason
+                result.comment_result = CommentProcessResult(
+                    status=CommentSubmitState.SKIPPED, error=f"post_guard:{excluded.reason}"
+                )
+                if self.state_mgr:
+                    self.state_mgr.update(inc_guard_excluded=True, message=f"상세 이동 생략: {excluded.reason}")
+                return result
+
         # 1. 상세 페이지 이동 및 TargetPostGuard 엄격 검증
         if self.state_mgr:
             self.state_mgr.update(new_state=FeedState.OPENING_POST, message=f"게시글 이동: {post.title or post.key}", post=post)
@@ -2006,6 +2018,21 @@ class PostProcessor:
 
                         # 최종 승인된 초안의 reaction mode 및 최종 댓글 로그 기록
                         if draft_text:
+                            from services.comments.style_normalizer import CommentStyleNormalizer
+                            recent_emoji_comments = self._recent_submitted_comments[-9:]
+                            if CommentStyleNormalizer.has_emoji(draft_text):
+                                if self.config.get("allow_soft_emoji") is False:
+                                    draft_text = CommentStyleNormalizer.strip_emojis(draft_text)
+                                else:
+                                    read_recent = getattr(self.history_store, "get_recent_submitted_comments", None)
+                                    if len(recent_emoji_comments) < 9 and callable(read_recent):
+                                        saved = read_recent(limit=9)
+                                        if isinstance(saved, list) and len(saved) > len(recent_emoji_comments):
+                                            recent_emoji_comments = list(reversed(saved))
+                                    draft_text, emoji_budget = CommentStyleNormalizer.limit_generated_emoji(
+                                        draft_text, recent_emoji_comments
+                                    )
+                                    logger.log(f"[COMMENT][EMOJI_BUDGET] post={post.key} decision={emoji_budget}")
                             logger.log(f"[COMMENT][FINAL_TEXT] {draft_text}")
                             self._record_reaction_mode(gen_ctx if "gen_ctx" in locals() else None)
 

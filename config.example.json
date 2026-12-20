@@ -30,6 +30,8 @@
   "action_delay_max": 2.5,
   "next_post_delay_min": 2.0,
   "next_post_delay_max": 5.0,
+  "excluded_post_delay_min": 0.3,
+  "excluded_post_delay_max": 0.8,
   "random_pause_enabled": true,
   "random_pause_chance": 0.1,
   "random_pause_min": 8.0,

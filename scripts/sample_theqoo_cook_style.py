@@ -56,7 +56,14 @@ def comment_texts(response):
     for entry in entries[:40]:
         if entry.get("is_writer"):
             continue
-        text = BeautifulSoup(entry.get("ct", ""), "html.parser").get_text(" ", strip=True)
+        raw = (entry.get("ct") or "").strip()
+        if re.fullmatch(r"https?://[^\s<>]+", raw):
+            continue
+        text = BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)
+        text = re.sub(r"https?://\S+|☞\d+덬", "", text)
+        text = " ".join(text.split())
+        if text.startswith("비회원은") and "댓글은 읽을 수 없습니다" in text:
+            continue
         if text and "삭제된 댓글" not in text:
             texts.append(text)
     return texts
@@ -69,6 +76,7 @@ def summarize(texts):
         "short_at_most_40": sum(len(t) <= 40 for t in texts),
         "laughter_or_tears": sum(bool(re.search(r"[ㅋㅎㅠㅜ]{2,}", t)) for t in texts),
         "reaction_opening": sum(bool(re.match(r"(?:와|오|어웅|우와|헐|대박)", t)) for t in texts),
+        "tilde": sum(bool(re.search(r"[~～]", t)) for t in texts),
         "questions": sum("?" in t for t in texts),
         "terminal_period": sum(t.endswith(".") for t in texts),
     }

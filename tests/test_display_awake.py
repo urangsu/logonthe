@@ -7,6 +7,13 @@ from services.display_awake import DisplayAwakeGuard
 
 class DisplayAwakeTests(unittest.TestCase):
     @patch("services.display_awake.sys.platform", "darwin")
+    @patch("services.display_awake.subprocess.run")
+    def test_display_wake_is_bounded_and_does_not_unlock(self, run):
+        self.assertTrue(DisplayAwakeGuard.wake_display())
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/caffeinate", "-u", "-t", "1"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 3)
+
+    @patch("services.display_awake.sys.platform", "darwin")
     @patch("services.display_awake.subprocess.Popen")
     def test_start_is_idempotent_and_bound_to_parent(self, popen):
         popen.return_value.poll.return_value = None

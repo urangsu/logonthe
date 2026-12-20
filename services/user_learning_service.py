@@ -18,7 +18,7 @@ _DEFAULT_DATA_DIR = (
     os.path.join(tempfile.gettempdir(), f"naver-learning-tests-{os.getpid()}")
     if _TEST_PROCESS else os.path.join(os.path.dirname(__file__), "..", "data")
 )
-USER_LEARNING_FILE = os.path.abspath(os.path.join(os.environ.get("NAVER_LEARNING_DATA_DIR", _DEFAULT_DATA_DIR), "user_learning_corpus.json"))
+USER_LEARNING_FILE = os.path.abspath(os.path.join(_DEFAULT_DATA_DIR if _TEST_PROCESS else os.environ.get("NAVER_LEARNING_DATA_DIR", _DEFAULT_DATA_DIR), "user_learning_corpus.json"))
 
 
 class CorpusSource(str, Enum):
@@ -275,36 +275,33 @@ class UserLearningService:
         for item in raw_entries:
             if not isinstance(item, dict):
                 continue
-            origin = item.get("origin")
-            if origin in ("auto_submit", "imported") or (origin == "test" and not _TEST_PROCESS):
-                continue
-            is_human = (
-                origin == "human_reviewed"
-                or (_TEST_PROCESS and origin == "test")
-                or item.get("decision_origin") == "user"
-                or item.get("is_user_edited") is True
-            )
-            if not is_human:
+            # A legacy edit flag alone also occurs in historical test fixtures.
+            if item.get("origin") != "human_reviewed" or item.get("decision_origin") != "user":
                 continue
             source_type = cls.normalize_source_type(item)
             # Rule: Never train on auto_submit!
-            if source_type == CorpusSource.AUTO_SUBMIT.value:
+            if source_type not in (CorpusSource.USER_EDIT.value, CorpusSource.USER_ADOPTED.value):
+                continue
+            if item.get("decision_origin") == "external" or item.get("source") in ("external", "auto_submit"):
                 continue
 
             decision = item.get("decision")
             if decision not in ("edited", "adopted"):
                 continue
 
-            submitted = (item.get("final_submitted") or "").strip()
+            if not isinstance(item.get("final_submitted"), str):
+                continue
+            submitted = unicodedata.normalize("NFC", item["final_submitted"]).strip()
             if not cls.is_valid_learning_text(submitted):
                 continue
 
-            norm_text = re.sub(r"\s+", "", submitted)
+            norm_text = re.sub(r"[\s\u200b-\u200d\ufeff]+", "", submitted)
             if norm_text in seen_texts:
                 continue
             seen_texts.add(norm_text)
 
             item_copy = dict(item)
+            item_copy["final_submitted"] = submitted
             item_copy["source_type"] = source_type
             cleaned.append(item_copy)
         return cleaned
@@ -399,12 +396,8 @@ class UserLearningService:
             raw_entries = cls.load_corpus()
         total_raw = len(raw_entries)
 
-        user_edits_total = sum(
-            1 for it in raw_entries
-            if cls.normalize_source_type(it) == CorpusSource.USER_EDIT.value
-        )
-
         cleaned = cls.get_cleaned_corpus(raw_entries)
+        user_edits_total = sum(it["source_type"] == CorpusSource.USER_EDIT.value for it in cleaned)
         cleaned_count = len(cleaned)
 
         cat_upper = (category or "GENERAL").upper()
@@ -437,7 +430,7 @@ class UserLearningService:
 
             text = item.get("final_submitted", "")
             if re.sub(r"\s+", "", text) in recent_norms:
-                score -= 20.0
+                continue
             for phrase in ("조합이라니", "군침", "비주얼", "궁금", "든든"):
                 if phrase in text and sum(phrase in c for c in (recent_comments or [])[-5:]) >= 3:
                     score -= 1.0
@@ -493,5 +486,5 @@ class UserLearningService:
             recent_comments=recent_comments,
         )
         cleaned = cls.get_cleaned_corpus(raw_entries)
-        profile = cls.compute_style_profile(cleaned)
+        profile = cls.compute_style_profile(cleaned[-50:])
         return examples, stats, profile

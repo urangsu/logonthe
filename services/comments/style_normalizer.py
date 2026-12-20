@@ -157,6 +157,24 @@ class CommentStyleNormalizer:
         return res_str
 
     @classmethod
+    def limit_generated_emoji(cls, text: str, recent_comments: List[str]) -> tuple[str, str]:
+        """Keep at most four emoji-bearing comments per ten generated drafts approved for posting."""
+        emojis = cls.extract_emojis(text)
+        if not emojis:
+            return text, "none"
+        recent = recent_comments[-9:]
+        if sum(cls.has_emoji(comment) for comment in recent) >= 4:
+            return cls.strip_emojis(text), "rolling_40_percent"
+        if recent:
+            def base(emoji: str) -> str:
+                return re.sub(r"[\ufe0e\ufe0f]", "", emoji)
+
+            previous = {base(emoji) for emoji in cls.extract_emojis(recent[-1])}
+            if any(base(emoji) in previous for emoji in emojis):
+                return cls.strip_emojis(text), "consecutive_same_emoji"
+        return text, "kept"
+
+    @classmethod
     def normalize_style(
         cls,
         text: str,

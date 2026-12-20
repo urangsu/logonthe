@@ -40,3 +40,27 @@ def test_missing_count_is_partial_not_confirmed_zero(collector):
     with patch(collector.__module__ + ".interruptible_wait"):
         _, state, _ = collector.collect(page, "me", "1")
     assert state == "partial"
+
+
+@pytest.mark.parametrize("counts,more,expected_count,expected_state", [
+    ('<span class="u_cbox_count" style="display:none">0</span><span class="u_cbox_count">2</span>', '', 2, 'partial'),
+    ('<span class="u_cbox_count">0</span>', '', 0, 'partial'),
+    ('<span class="u_cbox_count">1</span>', '<a class="u_cbox_btn_more">더보기</a>', 1, 'partial'),
+    ('<span class="u_cbox_count">1</span>', '', 1, 'complete'),
+])
+def test_comment_completion_rejects_hidden_zero_and_remaining_pages(counts, more, expected_count, expected_state):
+    html = counts + more + '<li class="u_cbox_comment"><a href="https://blog.naver.com/user_a">A</a></li>'
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            dom = browser.new_page()
+            dom.set_content(html)
+            page = MagicMock()
+            page.locator.return_value.first.count.return_value = 0
+            page.evaluate.side_effect = dom.evaluate
+            with patch('services.comment_participant_collector.interruptible_wait'):
+                _, state, count = CommentParticipantCollector.collect(page, 'me', '1')
+        finally:
+            browser.close()
+    assert count == expected_count
+    assert state == expected_state

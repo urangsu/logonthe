@@ -3,7 +3,7 @@
   "name": "Naver Assistant Gemini Bridge",
   "version": "13.2.9",
   "description": "Connects the local Naver Blog Assistant to the already signed-in Gemini tab.",
-  "permissions": ["scripting", "tabs"],
+  "permissions": ["scripting", "tabs", "alarms"],
   "host_permissions": ["http://127.0.0.1/*", "https://gemini.google.com/*"],
   "background": {"service_worker": "background.js"},
   "action": {"default_popup": "popup.html", "default_title": "Gemini Bridge"},
